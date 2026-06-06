@@ -8,3 +8,29 @@ wheels/
 
 # Virtual environments
 .venv
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# 测试 / 临时
+*.tmp
+*.bak
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 用户的工程文件（个人数据，不入库）
+*.vcproj.json
+~*.vcproj.json
+
+# 渲染测试产物
+test_*.mp4
+out_*.mp4

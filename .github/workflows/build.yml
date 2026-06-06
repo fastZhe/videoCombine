@@ -1,0 +1,149 @@
+# GitHub Actions: 三平台打包
+#
+# 触发：
+#   - push tag v*    → 三平台都 build + 上传 artifact
+#   - push main      → 只 build 不上传（开发迭代）
+#   - workflow_dispatch → 手动触发
+#
+# 产物：
+#   Actions 页面 → Artifacts → 下载 zip
+#   也可以在 Release 页面下载（需要打 tag）
+#
+# 免费额度：公开 repo 无限；私有 repo 2000 分钟/月
+# macOS runner ×10 倍率；本 workflow 每次约 60-80 分钟
+
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 打 tag 时需要写 release
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: video-combine-macos
+            spec_args: ""  # spec 里有 BUNDLE 块自动生成 .app
+          - os: windows-latest
+            artifact: video-combine-windows
+            spec_args: ""
+          - os: ubuntu-latest
+            artifact: video-combine-linux
+            spec_args: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      # ---- 装 ffmpeg（每个 OS 各自的包管理器） ----
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install ffmpeg (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y
+        shell: powershell
+
+      # ---- 装 uv + 同步依赖 ----
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+            version: "latest"
+
+      - name: Sync deps (含 PyInstaller)
+        run: uv sync --group dev
+
+      # ---- 跑 PyInstaller ----
+      - name: Build with PyInstaller
+        run: .venv/bin/pyinstaller video-combine.spec --noconfirm --clean
+        shell: bash
+
+      # Windows runner 的 PyInstaller 在 .venv/Scripts 下
+      - name: Build with PyInstaller (Windows)
+        if: runner.os == 'Windows'
+        run: .venv\Scripts\pyinstaller.exe video-combine.spec --noconfirm --clean
+        shell: bash
+
+      # ---- 验证产物存在 ----
+      - name: List dist (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ls -la dist/
+          test -d dist/video-combine.app || (echo "ERROR: .app not built" && exit 1)
+          echo "✓ video-combine.app exists"
+
+      - name: List dist (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          dir dist\
+          if (!(Test-Path dist\video-combine\video-combine.exe)) { Write-Error "exe not built"; exit 1 }
+          echo "✓ video-combine.exe exists"
+
+      - name: List dist (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ls -la dist/
+          test -x dist/video-combine/video-combine || (echo "ERROR: binary not executable" && exit 1)
+          echo "✓ video-combine binary exists"
+
+      # ---- 打包成 zip 上传 ----
+      - name: Package (macOS .app → zip)
+        if: runner.os == 'macOS'
+        run: |
+          cd dist
+          # .app 本身就是个目录；用 ditto 保留扩展属性（macOS 习惯）
+          ditto -c -k --sequesterRsrc --keepParent video-combine.app video-combine-macos.zip
+          ls -la video-combine-macos.zip
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cd dist
+          Compress-Archive -Path video-combine -DestinationPath video-combine-windows.zip
+          ls -la
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cd dist
+          zip -r video-combine-linux.zip video-combine/
+          ls -la video-combine-linux.zip
+
+      # ---- 上传到 Artifacts（每次都上） ----
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      # ---- 打 tag 时额外发 Release ----
+      - name: Create Release (tag 触发)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          draft: false
+          generate_release_notes: true
