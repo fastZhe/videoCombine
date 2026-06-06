@@ -82,10 +82,35 @@ class BGM:
 
 @dataclass
 class OutputConfig:
+    """输出配置。
+
+    - 视频编码：
+      - codec: 'libx264' / 'libx265' / 'h264_videotoolbox' / 'hevc_videotoolbox' / 'libsvtav1' / 'copy'
+      - preset: 'ultrafast' / 'fast' / 'medium' / 'slow' / 'veryfast' ...  硬件编码器忽略
+      - rate_mode: 'bitrate'（按 -b:v 走）或 'crf'（按 -crf 走，CRF 模式质量更稳）
+      - crf: 0~51；18~28 是常用区间，越小质量越高
+    - 音频编码：
+      - audio_codec: 'aac' / 'mp3' / 'flac' / 'copy'
+      - audio_bitrate: '128k' / '192k' / '320k'
+    - 像素：pix_fmt（默认 yuv420p 兼容性最好）
+    - 容器优化：faststart（mp4 边下边播；非 mp4 自动忽略）
+    """
+    # 容器与路径
+    output_path: str = "output.mp4"
+    # 视频
     resolution: Tuple[int, int] = (1920, 1080)
     fps: int = 30
-    video_bitrate: str = "8M"
-    output_path: str = "output.mp4"
+    video_codec: str = "libx264"
+    preset: str = "medium"
+    rate_mode: str = "bitrate"        # 'bitrate' | 'crf'
+    video_bitrate: str = "8M"         # rate_mode='bitrate' 时使用
+    crf: int = 20                     # rate_mode='crf' 时使用
+    pix_fmt: str = "yuv420p"
+    # 音频
+    audio_codec: str = "aac"
+    audio_bitrate: str = "192k"
+    # 容器
+    faststart: bool = True
 
 
 @dataclass
@@ -503,16 +528,36 @@ def render(
             project.bgm.enabled and project.bgm.path
             and Path(project.bgm.path).exists()
         ) else "[aout]",
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-b:v", project.output.video_bitrate,
-        "-r", str(project.output.fps),
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-movflags", "+faststart",
-        str(out_path),
     ]
+    # 视频编码器
+    vcodec = project.output.video_codec
+    cmd += ["-c:v", vcodec]
+    # 硬件编码器（videotoolbox / nvenc / qsv / vaapi）不读 -preset
+    _HW_CODECS = (
+        "h264_videotoolbox", "hevc_videotoolbox",
+        "h264_nvenc", "hevc_nvenc",
+        "h264_qsv", "hevc_qsv",
+        "h264_vaapi", "hevc_vaapi",
+    )
+    if vcodec not in _HW_CODECS and vcodec != "copy":
+        cmd += ["-preset", project.output.preset]
+    # 码率 / CRF
+    if project.output.rate_mode == "crf" and vcodec != "copy":
+        cmd += ["-crf", str(int(project.output.crf))]
+    else:
+        cmd += ["-b:v", project.output.video_bitrate]
+    # 像素格式（copy 不设）
+    if vcodec != "copy":
+        cmd += ["-pix_fmt", project.output.pix_fmt]
+    cmd += ["-r", str(project.output.fps)]
+    # 音频编码器
+    cmd += ["-c:a", project.output.audio_codec]
+    if project.output.audio_codec != "copy":
+        cmd += ["-b:a", project.output.audio_bitrate]
+    # faststart 仅 mp4 生效
+    if project.output.faststart and str(out_path).lower().endswith(".mp4"):
+        cmd += ["-movflags", "+faststart"]
+    cmd += [str(out_path)]
 
     if progress:
         progress(0.0, f"开始渲染 → {out_path}")

@@ -35,9 +35,14 @@ class PreviewPane(QWidget):
     def _build_ui(self):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
+        # 显式不透明灰底，避免预览 tab 透到主界面
+        self.setAutoFillBackground(True)
+        self.setStyleSheet("QWidget { background-color: #2b2b2b; }")
         # 视频区
         self.video = QVideoWidget(self)
         self.video.setMinimumHeight(240)
+        self.video.setAutoFillBackground(True)
+        self.video.setStyleSheet("background-color: #000;")
         v.addWidget(self.video, 1)
         # 播放控制
         ctrl = QHBoxLayout()

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTextEdit,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -67,6 +69,7 @@ from project import load_project, save_project
 from gui_timeline import TimelineView
 from gui_frame_select import FrameSelectDialog
 from gui_source_player import SourcePlayerPane
+from gui_export import ExportDialog
 
 
 # ---------------- 后台渲染 worker（避免阻塞 UI） ----------------
@@ -143,24 +146,18 @@ class MainWindow(QMainWindow):
         file_menu.addAction(a_quit)
 
         run_menu = m.addMenu("生成")
+        a_export = QAction("📤 导出视频…", self)
+        a_export.setShortcut("Ctrl+E")
+        a_export.triggered.connect(self.on_export)
+        run_menu.addAction(a_export)
+        run_menu.addSeparator()
         a_render = QAction("开始渲染", self)
         a_render.setShortcut("Ctrl+R")
         a_render.triggered.connect(self.on_render)
         run_menu.addAction(a_render)
 
         view_menu = m.addMenu("视图")
-        a_toggle_player = QAction("源视频播放器", self)
-        a_toggle_player.setCheckable(True)
-        a_toggle_player.setChecked(True)
-        a_toggle_player.setShortcut("Ctrl+Shift+P")
-        a_toggle_player.triggered.connect(
-            lambda checked: self.dock_source_player.setVisible(checked)
-        )
-        # 反向同步：dock 关闭时菜单 uncheck
-        self.dock_source_player.visibilityChanged.connect(
-            lambda v: a_toggle_player.setChecked(v)
-        )
-        view_menu.addAction(a_toggle_player)
+        # 源播放器已嵌入左栏，菜单里不再有独立开关
         view_menu.addSeparator()
         a_toggle_log = QAction("底部面板（进度/日志/预览/源信息）", self)
         a_toggle_log.setCheckable(True)
@@ -175,6 +172,30 @@ class MainWindow(QMainWindow):
         view_menu.addAction(a_toggle_log)
 
     def _build_ui(self):
+        # === 顶部工具栏：显眼的一键导出 ===
+        tb = QToolBar("主工具栏", self)
+        tb.setMovable(False)
+        tb.setIconSize(QSize(20, 20))
+        tb.setStyleSheet("QToolBar { padding: 4px; spacing: 6px; }")
+        self.addToolBar(Qt.TopToolBarArea, tb)
+        # 导出（主操作，最大、最显眼的按钮）
+        self.action_export = QAction("📤 导出视频…", self)
+        self.action_export.setToolTip("选择输出路径 + 编码参数，然后渲染（Ctrl+E）")
+        self.action_export.setShortcut("Ctrl+E")
+        self.action_export.triggered.connect(self.on_export)
+        # 渲染快捷键（直接用当前 OutputConfig 渲染，跳过对话框）
+        self.action_render = QAction("▶ 渲染", self)
+        self.action_render.setToolTip("直接用当前 OutputConfig 渲染（Ctrl+R）")
+        self.action_render.setShortcut("Ctrl+R")
+        self.action_render.triggered.connect(self.on_render)
+        tb.addAction(self.action_export)
+        tb.addAction(self.action_render)
+        tb.addSeparator()
+
+        # === 源视频播放器（先建出来，因为 _build_sources_pane 要把它嵌进左栏） ===
+        self.source_player = SourcePlayerPane()
+        self.dock_source_player = None  # 旧 dock 名保留为 None，避免别处报 AttributeError
+
         # 中央 splitter —— 三栏：源视频 / 拼接片段 / 参数（栏间分隔可拖）
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)   # 不允许把任何一栏拖到完全收起
@@ -194,6 +215,9 @@ class MainWindow(QMainWindow):
         bottom = QWidget()
         bot_lay = QVBoxLayout(bottom)
         bot_lay.setContentsMargins(8, 4, 8, 8)
+        # 整个底部 tab 内容区都强制不透明（避免某些 macOS 主题下透出主界面）
+        bottom.setStyleSheet("QWidget { background-color: #f5f5f5; }")
+        bottom.setAutoFillBackground(True)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -201,7 +225,13 @@ class MainWindow(QMainWindow):
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumHeight(180)
-        self.txt_log.setStyleSheet("font-family: Menlo, monospace; font-size: 11px;")
+        # 显式白底深字：避免任何"透到主界面"的视觉效果
+        self.txt_log.setStyleSheet(
+            "QTextEdit { background-color: #1e1e1e; color: #d4d4d4;"
+            " font-family: Menlo, monospace; font-size: 11px;"
+            " border: 1px solid #555; }"
+        )
+        self.txt_log.setAutoFillBackground(True)
         bot_lay.addWidget(self.txt_log, 1)
         h_bottom = QHBoxLayout()
         self.btn_preview = QPushButton("生成预览")
@@ -223,6 +253,8 @@ class MainWindow(QMainWindow):
         # 用 dock 放底部（可隐藏），内含 3 个 tab：进度/日志 + 预览 + 源信息
         from PySide6.QtWidgets import QDockWidget, QTabWidget
         bottom_tabs = QTabWidget()
+        bottom_tabs.setDocumentMode(False)
+        bottom_tabs.setAutoFillBackground(True)
         bottom_tabs.addTab(bottom, "进度 / 日志")
         from gui_preview import PreviewPane
         self.preview_pane = PreviewPane(self)
@@ -234,52 +266,48 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("进度 / 日志 / 预览 / 源信息", self)
         dock.setWidget(bottom_tabs)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        # 显式不透明：避免某些 macOS 主题下 dock 透明
+        dock.setAutoFillBackground(True)
+        dock.setStyleSheet(
+            "QDockWidget { background-color: #f5f5f5; }"
+            "QDockWidget::title { background-color: #e0e0e0; padding: 4px; }"
+        )
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+        # 默认折叠：底部 dock 隐藏，只在状态栏露出一个按钮
+        dock.hide()
         self.dock_bottom = dock
+        # 双向同步：dock 被用户点 × 关掉时也要更新按钮状态
+        dock.visibilityChanged.connect(self._on_bottom_dock_visibility_changed)
 
-        # === 源视频播放器 dock（浮窗，初始在主窗口右上角） ===
-        self.source_player = SourcePlayerPane()
-        self.dock_source_player = QDockWidget("源视频播放器（看视频选段）", self)
-        self.dock_source_player.setWidget(self.source_player)
-        self.dock_source_player.setFeatures(
-            QDockWidget.DockWidgetMovable
-            | QDockWidget.DockWidgetFloatable
-            | QDockWidget.DockWidgetClosable
-        )
-        # 初始位置：浮在主窗口右上方，默认 720x420
-        self.dock_source_player.setFloating(True)
-        self.dock_source_player.resize(720, 420)
-        # 浮窗初始位置：主窗口右侧 100px
-        main_geo = self.geometry()
-        self.dock_source_player.move(
-            main_geo.x() + main_geo.width() + 20,
-            main_geo.y() + 80,
-        )
-        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_source_player)
+        # （源视频播放器已嵌入到左栏源视频列表下方，无独立 dock）
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("就绪")
+        # 状态栏右侧：底部面板折叠按钮（默认折叠）
+        self._btn_toggle_bottom = QToolButton()
+        self._btn_toggle_bottom.setText("📋 日志 / 预览")
+        self._btn_toggle_bottom.setToolTip(
+            "显示/隐藏底部面板（进度 / 日志 / 预览 / 源信息）"
+        )
+        self._btn_toggle_bottom.setCheckable(True)
+        self._btn_toggle_bottom.setChecked(False)
+        self._btn_toggle_bottom.setStyleSheet("padding: 2px 10px;")
+        self._btn_toggle_bottom.clicked.connect(self._toggle_bottom_dock)
+        self.status.addPermanentWidget(self._btn_toggle_bottom)
 
     # ---------- 各栏构造 ----------
 
     def _build_sources_pane(self) -> QWidget:
-        """左栏：源视频列表（播放器搬到独立 QDockWidget 浮窗）"""
+        """左栏：源视频列表 + 源视频播放器（直接嵌入，不再用浮动 dock）"""
         pane = QWidget()
         outer = QVBoxLayout(pane)
         outer.setContentsMargins(8, 8, 4, 8)
+        outer.setSpacing(6)
         # 标题行：左标题 + 右按钮
         header = QHBoxLayout()
         header.addWidget(QLabel("源视频素材"))
         header.addStretch()
-        # 显式"播放器"按钮（关掉播放器后能重新打开）
-        self.btn_show_player = QPushButton("播放器")
-        self.btn_show_player.setToolTip("显示/隐藏 源视频播放器浮窗（也可菜单 视图 → 源视频播放器 / Ctrl+Shift+P）")
-        self.btn_show_player.clicked.connect(
-            lambda: (self.dock_source_player.setVisible(not self.dock_source_player.isVisible()),
-                     self.dock_source_player.setFloating(True))
-        )
-        header.addWidget(self.btn_show_player)
         b_add_src = QPushButton("+ 添加视频")
         b_add_src.clicked.connect(self.on_add_videos)
         header.addWidget(b_add_src)
@@ -290,12 +318,10 @@ class MainWindow(QMainWindow):
         header.addWidget(self.b_add_seg)
         outer.addLayout(header)
 
-        # 源表（不再含播放器，固定高度不变化）
+        # 源表
         from PySide6.QtWidgets import QSizePolicy as _QSP2
         self.src_table = QTableWidget(0, 3)
         self.src_table.setHorizontalHeaderLabels(["文件", "段数", "操作"])
-        # 列宽策略：col 0（文件名）吃掉所有剩余空间填满，col 1+2 按内容自适应
-        # 这样无论表宽多少，3 列都占满整个宽度，没有空隙
         self.src_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.src_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.src_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -303,13 +329,26 @@ class MainWindow(QMainWindow):
         self.src_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.src_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.src_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        # 行数变化不撑高 splitter：sizePolicy 横向 Ignored、纵向 Expanding
+        # 高度限制：避免加了一堆源后把播放器挤没了
         self.src_table.setSizePolicy(_QSP2.Ignored, _QSP2.Expanding)
         self.src_table.setMinimumHeight(120)
+        self.src_table.setMaximumHeight(280)
         # 右键菜单：弹出"打开所在文件夹 / 删除"
         self.src_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.src_table.customContextMenuRequested.connect(self._on_src_table_context_menu)
-        outer.addWidget(self.src_table, 1)
+        outer.addWidget(self.src_table)
+
+        # 分隔线
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        outer.addWidget(sep)
+
+        # 源视频播放器（就放在源表下面，固定最小高度；源播放器的全屏功能照旧用独立窗口）
+        player_box_label = QLabel("源视频预览（选中上方行加载）")
+        player_box_label.setStyleSheet("color: #555; font-size: 11px;")
+        outer.addWidget(player_box_label)
+        outer.addWidget(self.source_player, 1)  # stretch=1 让播放器占据剩余空间
         return pane
 
     def _build_source_info_tab(self) -> QWidget:
@@ -790,31 +829,16 @@ class MainWindow(QMainWindow):
         self._log(f"已从源添加片段: {Path(path).name} [{start:.2f}s, {end:.2f}s)")
 
     def _on_source_player_fullscreen(self, is_full: bool):
-        """源播放器全屏切换：现在由 SourcePlayerPane 内部用独立 QMainWindow 处理
-        （避免对浮窗态 QDockWidget 调 showFullScreen() 在 macOS 上不可靠）。
-        MainWindow 这边只做防御性回调（按钮文字同步），并保证 dock 在浮窗态。"""
-        dock = self.dock_source_player
-        if is_full and not dock.isFloating():
-            dock.setFloating(True)
+        """源播放器全屏切换：现在由 SourcePlayerPane 内部用独立 QMainWindow 处理。
+        MainWindow 这边只做按钮文字兜底同步。"""
         # 兜底：把按钮文字与内部状态对齐（正常情况下 _enter/_exit 已自行设置）
         self.source_player.set_fullscreen_state(is_full)
 
     def _on_source_player_aspect_changed(self, aspect: float):
-        """视频加载完：按当前 dock 宽 × 比例 算新高度，立即 resize。"""
-        if aspect <= 0:
-            return
-        dock = self.dock_source_player
-        if dock.isFullScreen() or not dock.isFloating():
-            return
-        # 普通浮窗态：按 dock 宽 resize 高
-        cur_w = dock.width()
-        cur_h = int(cur_w / aspect)
-        # 不让过高（受主窗口高度限制）
-        main_geo = self.geometry()
-        if cur_h > main_geo.height() - 100:
-            cur_h = main_geo.height() - 100
-            cur_w = int(cur_h * aspect)
-        dock.resize(cur_w, cur_h)
+        """视频加载完：源播放器已嵌入左栏，不再需要按 dock 宽 resize。
+        保留此回调用于将来扩展（比如想按比例调左栏宽度）。"""
+        # no-op：源播放器已嵌入左栏，宽高由 splitter 拖动控制
+        return
 
     # ---------- 时间轴操作 ----------
 
@@ -1081,6 +1105,39 @@ class MainWindow(QMainWindow):
 
     # ---------- 渲染 ----------
 
+    def on_export(self):
+        """导出按钮：弹编码参数对话框 → 用户确认 → 写入 project.output → 调 on_render 渲染。"""
+        self._sync_project_from_table()
+        if not self.project.clips:
+            QMessageBox.warning(self, "无视频", "请先添加至少一个视频")
+            return
+        # 取第一个源的宽高 / 帧率作为对话框的"原画"参考
+        sw, sh, sfps = 0, 0, 0.0
+        try:
+            from pipeline import probe_video_info
+            info = probe_video_info(self.project.clips[0].path)
+            sw, sh = int(info.get("width", 0) or 0), int(info.get("height", 0) or 0)
+            sfps = float(info.get("fps", 0.0) or 0.0)
+        except Exception:
+            pass
+        dlg = ExportDialog(
+            self.project.output,
+            source_w=sw, source_h=sh, source_fps=sfps,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.Accepted:
+            self.project.output = dlg.get_config()
+            # 同步到参数面板（如果它有绑定）
+            try:
+                if hasattr(self, "spn_fps"):
+                    self.spn_fps.setValue(self.project.output.fps)
+                if hasattr(self, "edt_bitrate"):
+                    self.edt_bitrate.setText(self.project.output.video_bitrate)
+            except Exception:
+                pass
+            self._log(f"导出配置: {self.project.output}")
+            self.on_render()
+
     def on_render(self):
         self._sync_project_from_table()
         if not self.project.clips:
@@ -1193,6 +1250,22 @@ class MainWindow(QMainWindow):
             self.btn_stop.setText("停止中…")
             self._log("停止请求已发送…")
             self.status.showMessage("正在停止…")
+
+    # ---------- 底部面板折叠 ----------
+
+    def _toggle_bottom_dock(self, checked: bool):
+        """状态栏按钮：展开/收起底部面板（进度 / 日志 / 预览 / 源信息）。"""
+        if checked:
+            self.dock_bottom.show()
+        else:
+            self.dock_bottom.hide()
+
+    def _on_bottom_dock_visibility_changed(self, visible: bool):
+        """dock 自身被关闭时同步状态栏按钮的 checked 状态。"""
+        if self._btn_toggle_bottom.isChecked() != visible:
+            self._btn_toggle_bottom.blockSignals(True)
+            self._btn_toggle_bottom.setChecked(visible)
+            self._btn_toggle_bottom.blockSignals(False)
 
     def _on_render_progress(self, pct: float, msg: str):
         self.progress.setValue(int(pct * 100))

@@ -55,11 +55,11 @@ class SourcePlayerPane(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
-        # 视频：KeepAspectRatioByExpanding 填满 widget，必要时微裁边 → 无黑边
+        # 视频：KeepAspectRatio 完整展示，必要时上下/左右留黑边（letterbox）
         self.video = QVideoWidget()
         self.video.setMinimumHeight(180)
         self.video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.video.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+        self.video.setAspectRatioMode(Qt.KeepAspectRatio)
         v.addWidget(self.video, 1)
         # 保留主布局引用，全屏退出时把 video 放回原位置（index 0）
         self._main_layout = v
