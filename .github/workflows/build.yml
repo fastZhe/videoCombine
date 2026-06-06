@@ -126,10 +126,14 @@ jobs:
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
+        # Windows runner 默认 shell 是 PowerShell（不是 bash），所以：
+        #   - 用 Compress-Archive（PowerShell 内置）打包
+        #   - 用 Get-ChildItem 而不是 ls -la（-la 不是 PowerShell 合法参数）
+        shell: pwsh
         run: |
           cd dist
           Compress-Archive -Path video-combine -DestinationPath video-combine-windows.zip
-          ls -la
+          Get-ChildItem
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
