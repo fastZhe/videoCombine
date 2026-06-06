@@ -6,7 +6,9 @@ Phase 2 待加：时间轴拖拽 + 帧级选择 + 预览
 """
 from __future__ import annotations
 
+import dataclasses
 import sys
+import tempfile
 import threading
 from collections import Counter
 from pathlib import Path
@@ -26,9 +28,11 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -59,6 +63,8 @@ from pipeline import (
     render,
 )
 from project import load_project, save_project
+from gui_timeline import TimelineView
+from gui_frame_select import FrameSelectDialog
 
 
 # ---------------- 后台渲染 worker（避免阻塞 UI） ----------------
@@ -69,9 +75,10 @@ class RenderWorker(QObject):
     finished = Signal(str)         # output path
     failed = Signal(str)           # error message
 
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, stop_event: Optional[threading.Event] = None):
         super().__init__()
         self.project = project
+        self._stop_event = stop_event
         self._thread: Optional[threading.Thread] = None
 
     def start(self):
@@ -79,139 +86,12 @@ class RenderWorker(QObject):
             try:
                 def cb(pct, msg):
                     self.progress.emit(pct, msg)
-                out = render(self.project, progress=cb)
+                out = render(self.project, progress=cb, stop_event=self._stop_event)
                 self.finished.emit(out)
             except Exception as e:
                 self.failed.emit(str(e))
         self._thread = threading.Thread(target=run, daemon=True)
         self._thread.start()
-
-
-# ---------------- 拖拽重排的 QTableWidget 子类 ----------------
-
-class DragDropTable(QTableWidget):
-    """片段表：手动 mouse-event 拖拽重排。
-
-    不依赖 Qt 自带的 InternalMove（macOS 上有 item 数据丢失的坑），
-    改用 mousePressEvent / mouseMoveEvent / mouseReleaseEvent 自己实现：
-    拖动时显示一条水平指示线，松手时把源行的 (text, UserRole data) 存为
-    纯 Python 然后用 setItem 写回——完全可控，跨平台一致。
-    """
-    rowsReordered = Signal()
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # 拖拽状态
-        self._press_pos = None           # type: Optional[QPoint]
-        self._press_row = -1
-        self._dragging = False
-        # 拖拽指示线（覆盖在 viewport 上）
-        self._indicator = QFrame(self.viewport())
-        self._indicator.setFrameShape(QFrame.NoFrame)
-        self._indicator.setStyleSheet("background-color: #1e88e5;")
-        self._indicator.setFixedHeight(2)
-        self._indicator.hide()
-        # 禁用 Qt 自带 drag-drop（自己接管 mouse event）
-        self.setDragEnabled(False)
-        self.setAcceptDrops(False)
-        self.setDragDropMode(QAbstractItemView.NoDragDrop)
-
-    # ---- 鼠标事件：自己实现 drag ----
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            idx = self.indexAt(event.pos())
-            if idx.isValid():
-                self._press_pos = event.pos()
-                self._press_row = idx.row()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        # 只在左键按住时检测
-        if (self._press_pos is not None
-                and (event.buttons() & Qt.LeftButton)
-                and not self._dragging):
-            # 超过 5px 算进入 drag
-            if (event.pos() - self._press_pos).manhattanLength() > 5:
-                self._dragging = True
-                self.viewport().setCursor(Qt.SizeVerCursor)
-        if self._dragging:
-            # 更新指示线 Y 位置
-            self._update_indicator_y(event.pos().y())
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if self._dragging and self._press_row >= 0 and event.button() == Qt.LeftButton:
-            target = self._row_at_y(event.pos().y())
-            self._perform_move(self._press_row, target)
-        # 清理状态
-        self._dragging = False
-        self._press_pos = None
-        self._press_row = -1
-        self._indicator.hide()
-        self.viewport().setCursor(Qt.ArrowCursor)
-        super().mouseReleaseEvent(event)
-
-    # ---- 拖拽实现细节 ----
-
-    def _update_indicator_y(self, y):
-        # 限制指示线在 viewport 范围内
-        h = self.viewport().height()
-        y = max(0, min(h - 1, y))
-        self._indicator.setGeometry(0, y - 1, self.viewport().width(), 2)
-        self._indicator.show()
-        self._indicator.raise_()
-
-    def _row_at_y(self, y):
-        """根据 Y 坐标返回目标插入行索引。落在某行中心上方 → 该行；下方 → 下一行。"""
-        n = self.rowCount()
-        if n == 0:
-            return 0
-        for r in range(n):
-            rect = self.visualItemRect(self.item(r, 0))
-            if rect.isValid() and y < rect.center().y():
-                return r
-        return n  # 末尾
-
-    def _perform_move(self, source: int, target: int):
-        """手动搬行：先存 (text, UserRole data) 纯数据，删行，插入新行，setItem 写回。"""
-        if source < 0 or source >= self.rowCount():
-            return
-        n_cols = self.columnCount()
-        # 1) 先把源行所有 cell 的 (text, UserRole data) 存为纯 Python
-        saved: list = []
-        for c in range(n_cols):
-            item = self.item(source, c)
-            if item is None:
-                saved.append(('', None))
-            else:
-                saved.append((item.text(), item.data(Qt.UserRole)))
-        # 2) no-op：拖到原位或紧邻下一位
-        if target == source or target == source + 1:
-            return
-        # 3) 解除源行 cell widget 父对象
-        for c in range(n_cols):
-            w = self.cellWidget(source, c)
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        # 4) 删源行
-        self.removeRow(source)
-        # 5) 目标行 > 源行 → 索引上移补偿
-        if target > source:
-            target -= 1
-        # 6) 插入新行
-        self.insertRow(target)
-        for c, (text, data) in enumerate(saved):
-            new_item = QTableWidgetItem(text)
-            if data is not None:
-                new_item.setData(Qt.UserRole, data)
-            if c == 0:
-                new_item.setFlags(new_item.flags() & ~Qt.ItemIsEditable)
-            self.setItem(target, c, new_item)
-        self.setCurrentCell(target, 0)
-        # 7) 通知父窗口：重绑所有删除按钮 + 同步 project
-        self.rowsReordered.emit()
 
 
 # ---------------- 主窗口 ----------------
@@ -223,6 +103,8 @@ class MainWindow(QMainWindow):
         self.resize(1200, 760)
         self.project = Project()
         self._render_worker: Optional[RenderWorker] = None
+        # 用于打断正在跑的 ffmpeg 渲染线程
+        self._render_stop_event: Optional[threading.Event] = None
         # 源视频 ffprobe 缓存：path -> probe_video_info 返回的 dict
         self._info_cache: dict = {}
 
@@ -292,17 +174,32 @@ class MainWindow(QMainWindow):
         self.txt_log.setStyleSheet("font-family: Menlo, monospace; font-size: 11px;")
         bot_lay.addWidget(self.txt_log, 1)
         h_bottom = QHBoxLayout()
+        self.btn_preview = QPushButton("生成预览")
+        self.btn_preview.setToolTip("低码率快速渲染（720p + 2M），约 1/4 时间")
+        self.btn_preview.clicked.connect(self.on_generate_preview)
+        h_bottom.addWidget(self.btn_preview)
+        h_bottom.addStretch()
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setStyleSheet("background-color: #d32f2f; color: white; font-weight: bold; padding: 6px 18px;")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._on_stop_render)
+        h_bottom.addWidget(self.btn_stop)
         self.btn_render = QPushButton("开始渲染")
         self.btn_render.setStyleSheet("font-weight: bold; padding: 6px 18px;")
         self.btn_render.clicked.connect(self.on_render)
-        h_bottom.addStretch()
         h_bottom.addWidget(self.btn_render)
         bot_lay.addLayout(h_bottom)
 
-        # 用 dock 放底部（可隐藏）
-        from PySide6.QtWidgets import QDockWidget
-        dock = QDockWidget("进度与日志", self)
-        dock.setWidget(bottom)
+        # 用 dock 放底部（可隐藏），内含 tab：进度/日志 + 预览播放器
+        from PySide6.QtWidgets import QDockWidget, QTabWidget
+        bottom_tabs = QTabWidget()
+        bottom_tabs.addTab(bottom, "进度 / 日志")
+        from gui_preview import PreviewPane
+        self.preview_pane = PreviewPane(self)
+        bottom_tabs.addTab(self.preview_pane, "预览")
+        self._bottom_tabs = bottom_tabs
+        dock = QDockWidget("进度 / 日志 / 预览", self)
+        dock.setWidget(bottom_tabs)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
         self.dock_bottom = dock
@@ -337,13 +234,17 @@ class MainWindow(QMainWindow):
         f_info = QFormLayout(gb_info)
         f_info.setLabelAlignment(Qt.AlignRight)
         self.lbl_info_name = QLabel("—")
+        # 限制最大宽度 + 长文件名 elide，避免把详情区撑得超宽
+        self.lbl_info_name.setMaximumWidth(220)
+        self.lbl_info_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_info_res = QLabel("—")
         self.lbl_info_fps = QLabel("—")
         self.lbl_info_dur = QLabel("—")
         self.lbl_info_codec = QLabel("—")
-        for lbl in (self.lbl_info_name, self.lbl_info_res, self.lbl_info_fps,
-                    self.lbl_info_dur, self.lbl_info_codec):
+        for lbl in (self.lbl_info_res, self.lbl_info_fps, self.lbl_info_dur,
+                    self.lbl_info_codec):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_info_name.setToolTip("")  # 选中后填入完整路径作为 tooltip
         f_info.addRow("文件名:", self.lbl_info_name)
         f_info.addRow("分辨率:", self.lbl_info_res)
         f_info.addRow("帧率:", self.lbl_info_fps)
@@ -369,36 +270,18 @@ class MainWindow(QMainWindow):
         pane = QWidget()
         lay = QVBoxLayout(pane)
         lay.setContentsMargins(4, 8, 4, 8)
-        lay.addWidget(QLabel("拼接片段（顺序=拼接顺序，可拖拽行重排）"))
+        lay.addWidget(QLabel("拼接片段（顺序=拼接顺序；拖块中间重排，拖边缘改起止，双击选帧，右键菜单）"))
 
-        self.table = DragDropTable(0, 5)
-        self.table.setHorizontalHeaderLabels(["文件", "起点(秒)", "结束(秒)", "倍速", "操作"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.table.setColumnWidth(0, 140)   # 初始宽度（可拖列边改，长文件名不会把列撑爆）
-        self.table.verticalHeader().setDefaultSectionSize(32)
-        # 选中行为（DragDropTable 内部用 mousePressEvent 实现拖拽，所以 click 不会进入拖拽）
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        # 编辑：双击 或 F2/Enter 才进编辑
-        self.table.setEditTriggers(
-            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
-        )
-        lay.addWidget(self.table, 1)
+        # 可视化时间轴
+        self.timeline = TimelineView()
+        lay.addWidget(self.timeline, 1)
+        # 信号连接（在 _connect_signals 里做）
 
+        # 下方操作按钮（保留"删除选中"以便在时间轴上选中后删除）
         clip_btns = QHBoxLayout()
-        b_del = QPushButton("删除选中")
-        b_del.clicked.connect(self.on_delete_selected)
-        b_up = QPushButton("上移")
-        b_up.clicked.connect(self.on_move_up)
-        b_down = QPushButton("下移")
-        b_down.clicked.connect(self.on_move_down)
+        b_del = QPushButton("删除选中片段")
+        b_del.clicked.connect(self._delete_selected_clip)
         clip_btns.addWidget(b_del)
-        clip_btns.addWidget(b_up)
-        clip_btns.addWidget(b_down)
         clip_btns.addStretch()
         lay.addLayout(clip_btns)
         return pane
@@ -494,18 +377,13 @@ class MainWindow(QMainWindow):
         # 行增/删 → 清掉详情区
         self.src_table.model().rowsRemoved.connect(lambda *_: self._show_source_info_for_current())
 
-        # === 片段表信号 ===
-        # 任何修改后能反映回 project
-        self.table.itemChanged.connect(self._on_table_item_changed)
-        # 片段增/删 → 刷新源表"段数"列 + 重绑删除按钮
-        self.table.model().rowsInserted.connect(lambda *_: self._update_src_counts())
-        self.table.model().rowsRemoved.connect(lambda *_: self._update_src_counts())
-        # 拖拽（Qt 原生 InternalMove）→ 也会触发 rowsInserted/rowsRemoved，
-        # 所以同一对 handler 把删除按钮重新绑到新位置 + 同步 project
-        self.table.model().rowsInserted.connect(self._on_rows_reordered)
-        self.table.model().rowsRemoved.connect(self._on_rows_reordered)
-        # 兼容老信号（保留以防有旧代码引用）
-        self.table.rowsReordered.connect(self._on_rows_reordered)
+        # === 时间轴信号 ===
+        self.timeline.clipReordered.connect(self._on_clip_reordered)
+        self.timeline.clipStartChanged.connect(self._on_clip_start_or_end_changed)
+        self.timeline.clipEndChanged.connect(self._on_clip_start_or_end_changed)
+        self.timeline.clipDoubleClicked.connect(self._on_clip_double_clicked)
+        self.timeline.clipContextMenu.connect(self._on_clip_context_menu)
+
         # 初始化一次（启动时禁用 + 清空详情）
         self._update_add_segment_enabled()
         self._clear_source_info()
@@ -604,7 +482,7 @@ class MainWindow(QMainWindow):
             self.src_table.removeRow(row)
         finally:
             self.src_table.blockSignals(False)
-        self._rebuild_clip_table()
+        self._refresh_timeline()
         self._update_src_counts()
         self._update_add_segment_enabled()
         self._log(f"删除源视频: {Path(path).name}（连带 {n_clips} 个片段）")
@@ -643,8 +521,13 @@ class MainWindow(QMainWindow):
 
     def _show_source_info(self, path: str):
         """探测并显示指定 path 的元信息。带缓存避免重复 ffprobe。"""
-        # 文件名（不论探测成功失败都显示）
-        self.lbl_info_name.setText(Path(path).name)
+        # 文件名：长名字 elide 到 label 宽度内，悬停看完整路径
+        name = Path(path).name
+        max_w = self.lbl_info_name.maximumWidth()
+        fm = self.lbl_info_name.fontMetrics()
+        elided = fm.elidedText(name, Qt.ElideRight, max_w)
+        self.lbl_info_name.setText(elided)
+        self.lbl_info_name.setToolTip(path)
         # 探测（带缓存）
         if path not in self._info_cache:
             self._info_cache[path] = probe_video_info(path)
@@ -701,140 +584,114 @@ class MainWindow(QMainWindow):
         new_end = 0.0
         new_speed = 1.0
 
-        self._append_clip_row(path, new_start, new_end, new_speed)
+        self.project.clips.append(Clip(path=path, start=new_start, end=new_end, speed=new_speed))
+        self._refresh_timeline()
         self._update_src_counts()
         self._log(f"添加片段: {Path(path).name} (从 {new_start}s 开始)")
 
-    def _append_clip_row(self, path: str, start: float = 0.0, end: float = 0.0, speed: float = 1.0):
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        self._set_row_content(row, path, start, end, speed)
+    # ---------- 时间轴操作 ----------
 
-        # 同步到 project
-        self._sync_project_from_table()
-        self._log(f"添加: {Path(path).name}")
+    def _refresh_timeline(self):
+        """按 project.clips 当前顺序重建时间轴。"""
+        self.timeline.set_clips(self.project.clips, get_dur_fn=self._get_clip_dur)
 
-    def _rebuild_clip_table(self):
-        """按 project.clips 顺序完全重建 clip 表（在删源/加载工程时用）"""
-        self.table.blockSignals(True)
+    def _get_clip_dur(self, path: str) -> float:
+        """取视频源时长（用于 time=0 时的 end=0 兜底）。带缓存避免重复 ffprobe。"""
+        if not hasattr(self, "_dur_cache"):
+            self._dur_cache = {}
+        if path not in self._dur_cache:
+            try:
+                self._dur_cache[path] = probe_duration(path)
+            except Exception:
+                self._dur_cache[path] = 5.0
+        return self._dur_cache[path]
+
+    def _on_clip_reordered(self, old_row: int, new_row: int):
+        """时间轴里片段被拖到新位置。"""
+        if old_row == new_row or not (0 <= old_row < len(self.project.clips)):
+            self._refresh_timeline()
+            return
+        clip = self.project.clips.pop(old_row)
+        # 插入位置：old < new 时，pop 后 new 已经减 1
+        insert_at = new_row
+        if old_row < new_row:
+            insert_at = new_row  # 因为已经 pop 了
+        self.project.clips.insert(insert_at, clip)
+        self._refresh_timeline()
+        self._log(f"片段重排: {old_row} → {new_row}")
+
+    def _on_clip_start_or_end_changed(self, row: int, _value: float):
+        """时间轴里片段的 start 或 end 被改。Clip 对象已被 scene 直接改好，这里 rebuild。"""
+        if 0 <= row < len(self.project.clips):
+            self._refresh_timeline()
+            c = self.project.clips[row]
+            self._log(f"片段 {row} 已更新: [{c.start}s, {c.end if c.end > 0 else 'end'})")
+
+    def _on_clip_double_clicked(self, row: int):
+        """双击片段 → 打开帧选择弹窗（一次完成起止设置，不需要中间选"起点/终点"）。"""
+        if not (0 <= row < len(self.project.clips)):
+            return
+        clip = self.project.clips[row]
+        # 探测视频时长 + fps
         try:
-            self.table.setRowCount(0)
-            for c in self.project.clips:
-                self.table.insertRow(self.table.rowCount())
-                self._set_row_content(self.table.rowCount() - 1, c.path, c.start, c.end, c.speed)
-        finally:
-            self.table.blockSignals(False)
-        self._sync_project_from_table()
+            info = probe_video_info(clip.path)
+            total_dur = info.get("duration", 30.0) or 30.0
+            fps = info.get("fps", 30.0) or 30.0
+        except Exception:
+            total_dur = 30.0
+            fps = 30.0
+        dlg = FrameSelectDialog(
+            self, clip.path,
+            clip.start,
+            clip.end if clip.end > 0 else total_dur,
+            total_dur, fps,
+        )
+        if dlg.exec() == FrameSelectDialog.Accepted:
+            new_start, new_end = dlg.get_result()
+            clip.start = new_start
+            clip.end = new_end
+            self._refresh_timeline()
+            self._log(f"片段 {row} 更新: [{new_start}s, {new_end if new_end > 0 else 'end'})")
 
-    def _set_row_content(self, row: int, path: str, start: float, end: float, speed: float):
-        """把一个 clip 的内容（4 个 cell item + 删除按钮）写到指定行。"""
-        # 文件名（只显示 basename，path 存到 user data）
-        item_path = QTableWidgetItem(Path(path).name)
-        item_path.setToolTip(path)
-        item_path.setData(Qt.UserRole, path)
-        item_path.setFlags(item_path.flags() & ~Qt.ItemIsEditable)
-        self.table.setItem(row, 0, item_path)
-
-        # 起点
-        self.table.setItem(row, 1, QTableWidgetItem(f"{start:.2f}"))
-
-        # 结束
-        self.table.setItem(row, 2, QTableWidgetItem(f"{end:.2f}"))
-
-        # 倍速
-        self.table.setItem(row, 3, QTableWidgetItem(f"{speed:.2f}"))
-
-        # 删除按钮（r 用默认参数捕获，避免循环闭包）
-        btn = QPushButton("删除")
-        btn.clicked.connect(lambda _, r=row: self._delete_row(r))
-        self.table.setCellWidget(row, 4, btn)
-
-    def _delete_row(self, row: int):
-        if 0 <= row < self.table.rowCount():
-            self.table.removeRow(row)
-            self._sync_project_from_table()
-
-    def on_delete_selected(self):
-        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
-        for r in rows:
-            self.table.removeRow(r)
-        self._sync_project_from_table()
-
-    def on_move_up(self):
-        r = self.table.currentRow()
-        if r <= 0:
+    def _on_clip_context_menu(self, row: int, screen_pos):
+        """右键片段弹菜单：倍速 / 删除。"""
+        if not (0 <= row < len(self.project.clips)):
             return
-        self._swap_rows(r, r - 1)
-        self.table.setCurrentCell(r - 1, 0)
-        self._sync_project_from_table()
+        clip = self.project.clips[row]
+        menu = QMenu(self)
+        # 倍速子菜单
+        speed_menu = menu.addMenu("倍速")
+        for s in [0.5, 1.0, 1.5, 2.0]:
+            act = speed_menu.addAction(f"{s}x")
+            act.triggered.connect(lambda _, sp=s: self._set_clip_speed(row, sp))
+        menu.addSeparator()
+        act_del = menu.addAction("删除此片段")
+        act_del.triggered.connect(lambda: self._delete_clip(row))
+        menu.exec(screen_pos)
 
-    def on_move_down(self):
-        r = self.table.currentRow()
-        if r < 0 or r >= self.table.rowCount() - 1:
-            return
-        self._swap_rows(r, r + 1)
-        self.table.setCurrentCell(r + 1, 0)
-        self._sync_project_from_table()
+    def _set_clip_speed(self, row: int, speed: float):
+        if 0 <= row < len(self.project.clips):
+            self.project.clips[row].speed = speed
+            self._refresh_timeline()
+            self._log(f"片段 {row} 倍速 → {speed}x")
 
-    def _swap_rows(self, a: int, b: int):
-        # 简单做法：拿出两行的所有 cell（包括 widget），重设
-        # 这里为简化：仅交换数据
-        for col in range(self.table.columnCount()):
-            item_a = self.table.takeItem(a, col)
-            item_b = self.table.takeItem(b, col)
-            self.table.setItem(a, col, item_b)
-            self.table.setItem(b, col, item_a)
-        # cell widget 单独处理（删除按钮）
-        wa = self.table.cellWidget(a, 4)
-        wb = self.table.cellWidget(b, 4)
-        self.table.removeCellWidget(a, 4)
-        self.table.removeCellWidget(b, 4)
-        if wb:
-            self.table.setCellWidget(a, 4, wb)
-        if wa:
-            self.table.setCellWidget(b, 4, wa)
+    def _delete_clip(self, row: int):
+        if 0 <= row < len(self.project.clips):
+            del self.project.clips[row]
+            self._refresh_timeline()
+            self._update_src_counts()
+            self._log(f"删除片段 {row}")
 
-    def _on_rows_reordered(self):
-        """拖拽完成后：清掉所有旧删除按钮，按当前行号重新绑一遍 + 同步 project。
-        DragDropTable 已经搬好了 cell item（path/start/end/speed），这里只管按钮。
-        """
-        for r in range(self.table.rowCount()):
-            old = self.table.cellWidget(r, 4)
-            if old is not None:
-                self.table.removeCellWidget(r, 4)
-                old.setParent(None)
-                old.deleteLater()
-            btn = QPushButton("删除")
-            btn.clicked.connect(lambda _, r=r: self._delete_row(r))
-            self.table.setCellWidget(r, 4, btn)
-        self._sync_project_from_table()
-
-    def _on_table_item_changed(self, item: QTableWidgetItem):
-        # 任意单元格改动都同步 project（简化处理，不做精细判断）
-        self._sync_project_from_table()
+    def _delete_selected_clip(self):
+        """时间轴上没 selectedItems API 的简单版：删最后一个。"""
+        if self.project.clips:
+            self._delete_clip(len(self.project.clips) - 1)
 
     def _sync_project_from_table(self):
-        clips: List[Clip] = []
-        for r in range(self.table.rowCount()):
-            path_item = self.table.item(r, 0)
-            if not path_item:
-                continue
-            path = path_item.data(Qt.UserRole) or path_item.text()
-            try:
-                start = float(self.table.item(r, 1).text())
-            except Exception:
-                start = 0.0
-            try:
-                end = float(self.table.item(r, 2).text())
-            except Exception:
-                end = 0.0
-            try:
-                speed = float(self.table.item(r, 3).text())
-            except Exception:
-                speed = 1.0
-            clips.append(Clip(path=path, start=start, end=end, speed=speed))
-        self.project.clips = clips
+        """把 GUI 控件值同步到 project（clips 来自时间轴，这里只同步非 clip 参数）。
 
+        保留旧名字以最小化改动。Phase 2.1 之后 clips 由 TimelineView 直接维护。
+        """
         # 同步其他参数
         self.project.transition = Transition(
             type=self.cmb_transition.currentText(),
@@ -931,8 +788,8 @@ class MainWindow(QMainWindow):
                 self._append_src_row(s.path)
         finally:
             self.src_table.blockSignals(False)
-        # 片段表
-        self._rebuild_clip_table()
+        # 片段表（时间轴）
+        self._refresh_timeline()
         self._update_src_counts()
         # 详情区清空
         self._clear_source_info()
@@ -998,31 +855,143 @@ class MainWindow(QMainWindow):
 
         # 启动后台渲染
         self.btn_render.setEnabled(False)
+        self.btn_preview.setEnabled(False)
+        self.btn_stop.setEnabled(True)
         self.progress.setValue(0)
         self.txt_log.clear()
         self._log(f"开始渲染 → {self.project.output.output_path}")
         self.status.showMessage("渲染中...")
+        self._render_mode = "main"
 
-        self._render_worker = RenderWorker(self.project)
+        # 共享 stop_event：用户点停止 → set → 渲染线程下一轮检查时 kill ffmpeg
+        self._render_stop_event = threading.Event()
+        self._render_worker = RenderWorker(self.project, stop_event=self._render_stop_event)
         self._render_worker.progress.connect(self._on_render_progress)
         self._render_worker.finished.connect(self._on_render_finished)
         self._render_worker.failed.connect(self._on_render_failed)
         self._render_worker.start()
+
+    def on_generate_preview(self):
+        """生成预览：用低码率临时副本快速渲染，完成后切到预览 tab 自动播放。"""
+        # 同样的前置校验
+        self._sync_project_from_table()
+        if not self.project.clips:
+            QMessageBox.warning(self, "无视频", "请先添加至少一个视频")
+            return
+        for c in self.project.clips:
+            if not Path(c.path).exists():
+                QMessageBox.warning(self, "找不到文件", f"文件不存在: {c.path}")
+                return
+        if self.project.bgm.enabled and self.project.bgm.path:
+            if not Path(self.project.bgm.path).exists():
+                QMessageBox.warning(self, "找不到 BGM", f"BGM 文件不存在: {self.project.bgm.path}")
+                return
+
+        # 构造低码率副本（720p + 2M，路径用 /tmp）
+        tmp_path = Path(tempfile.gettempdir()) / "video-combine-preview.mp4"
+        # 若已存在则换个名（避免 ffmpeg 覆盖）
+        if tmp_path.exists():
+            for i in range(1, 100):
+                cand = tmp_path.with_name(f"video-combine-preview-{i}.mp4")
+                if not cand.exists():
+                    tmp_path = cand
+                    break
+        preview_output = dataclasses.replace(
+            self.project.output,
+            resolution=(1280, 720),
+            video_bitrate="2M",
+            output_path=str(tmp_path),
+        )
+        preview_project = dataclasses.replace(self.project, output=preview_output)
+
+        # 启动后台渲染
+        self.btn_render.setEnabled(False)
+        self.btn_preview.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress.setValue(0)
+        self.txt_log.clear()
+        self._log(f"开始预览渲染 → {tmp_path}  (低码率 720p + 2M)")
+        self.status.showMessage("预览渲染中...")
+        self._render_mode = "preview"
+
+        self._render_stop_event = threading.Event()
+        self._render_worker = RenderWorker(preview_project, stop_event=self._render_stop_event)
+        self._render_worker.progress.connect(self._on_render_progress)
+        self._render_worker.finished.connect(self._on_render_finished)
+        self._render_worker.failed.connect(self._on_render_failed)
+        self._render_worker.start()
+
+    def _on_stop_render(self):
+        """停止按钮：发信号给渲染线程，下一轮 ffmpeg 输出读取时会 kill 子进程。"""
+        if self._render_stop_event and not self._render_stop_event.is_set():
+            self._render_stop_event.set()
+            self.btn_stop.setEnabled(False)
+            self.btn_stop.setText("停止中…")
+            self._log("停止请求已发送…")
+            self.status.showMessage("正在停止…")
 
     def _on_render_progress(self, pct: float, msg: str):
         self.progress.setValue(int(pct * 100))
         self._log(f"[{pct*100:5.1f}%] {msg}")
 
     def _on_render_finished(self, out_path: str):
-        self.progress.setValue(100)
         self.btn_render.setEnabled(True)
+        self.btn_preview.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("停止")
+        self.progress.setValue(100)
         self._log(f"完成 → {out_path}")
-        self.status.showMessage(f"完成: {out_path}", 8000)
-        QMessageBox.information(self, "渲染完成", f"输出文件:\n{out_path}")
+        # 自动 ffprobe 校验输出文件流情况（便于排查"没声音"之类问题）
+        self._verify_output_streams(out_path)
+        mode = getattr(self, "_render_mode", "main")
+        if mode == "preview":
+            # 切到预览 tab + 加载
+            self._bottom_tabs.setCurrentWidget(self.preview_pane)
+            self.preview_pane.load_and_play(out_path)
+            self.status.showMessage(f"预览就绪: {out_path}", 5000)
+        else:
+            self.status.showMessage(f"完成: {out_path}", 8000)
+            QMessageBox.information(self, "渲染完成", f"输出文件:\n{out_path}")
+
+    def _verify_output_streams(self, out_path: str):
+        """用 ffprobe 校验输出文件的音视频流情况，log 出来便于排查。"""
+        import subprocess
+        try:
+            # 视频流
+            v_r = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                 "stream=codec_name,width,height,r_frame_rate", "-of", "csv=p=0", out_path],
+                capture_output=True, text=True, timeout=10,
+            )
+            # 音频流
+            a_r = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                 "stream=codec_name,channels,channel_layout", "-of", "csv=p=0", out_path],
+                capture_output=True, text=True, timeout=10,
+            )
+            v_info = v_r.stdout.strip() or "（无）"
+            a_info = a_r.stdout.strip() or "（无）"
+            self._log(f"  视频流: {v_info}")
+            self._log(f"  音频流: {a_info}")
+            if not a_r.stdout.strip():
+                self._log("  ⚠ 输出文件没有音频流！可能源视频都没音，或 BGM 路径/启用问题")
+        except FileNotFoundError:
+            self._log("  (ffprobe 未找到，跳过流校验)")
+        except Exception as e:
+            self._log(f"  (流校验失败: {e})")
 
     def _on_render_failed(self, err: str):
         self.btn_render.setEnabled(True)
+        self.btn_preview.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("停止")
         self.progress.setValue(0)
+        # 用户主动停止：弹信息弹窗（不是错误），且 reset 进度
+        if "被用户停止" in err:
+            self._log(f"已停止")
+            self.status.showMessage("已停止", 5000)
+            QMessageBox.information(self, "已停止", "渲染已停止。")
+            return
         self._log(f"失败: {err}")
         self.status.showMessage("渲染失败", 5000)
         QMessageBox.critical(self, "渲染失败", err)

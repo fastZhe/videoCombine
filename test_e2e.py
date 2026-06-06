@@ -277,6 +277,61 @@ def test_5_1_audio_source():
     return out
 
 
+def test_frame_select_dialog():
+    """测试：FrameSelectDialog 能抽帧、点击缩略图返回正确时间。"""
+    import subprocess
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QTimer
+    from gui_frame_select import FrameSelectDialog
+
+    src = TEST_DIR / "frame_test.mp4"
+    if not src.exists():
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i",
+            "color=c=red:s=1280x720:r=30:d=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src),
+        ], check=True, capture_output=True)
+
+    # 已在别的测试里建过 QApplication
+    if QApplication.instance() is None:
+        app = QApplication(sys.argv)
+    else:
+        app = QApplication.instance()
+
+    dlg = FrameSelectDialog(None, str(src), 2.0, 8.0, 10.0, 30.0)
+    dlg.show()
+    app.processEvents()
+    # 验证初始抽到了 ~15 张缩略图（窗口懒加载）
+    assert len(dlg.strip._labels) > 0, "应抽到缩略图"
+    print(f"  初始窗口抽到 {len(dlg.strip._labels)} 张缩略图")
+    # 默认起止应为视频头尾（不是 clip 的当前 start/end）
+    assert dlg.result_start == 0.0, f"默认 result_start 应为 0.0，得到 {dlg.result_start}"
+    assert dlg.result_end == 10.0, f"默认 result_end 应为 10.0，得到 {dlg.result_end}"
+    # 测试翻页：跳到时间 = 5s（"下一页"）
+    dlg._on_next()
+    app.processEvents()
+    print(f"  下一页后窗口位置: {dlg._center_time:.1f}s  帧数: {len(dlg.strip._labels)}")
+    assert dlg._center_time > 0
+    # 单击某张缩略图（用窗口里的某个 time）
+    sample_time = dlg.strip._times[2] if len(dlg.strip._times) > 2 else 5.0
+    dlg._set_mode(dlg.MODE_START)
+    dlg._on_thumb_clicked(sample_time)
+    assert dlg.result_start == sample_time
+    # 切模式 + 选终点
+    dlg._set_mode(dlg.MODE_END)
+    sample_end_time = dlg.strip._times[4] if len(dlg.strip._times) > 4 else 7.0
+    dlg._on_thumb_clicked(sample_end_time)
+    assert dlg.result_end == sample_end_time
+    dlg._on_ok()
+    new_start, new_end = dlg.get_result()
+    assert new_start == sample_time
+    assert new_end == sample_end_time
+    dlg.close()
+    print(f"[OK] FrameSelectDialog 懒加载：start={new_start:.1f}s end={new_end:.1f}s\n")
+
+
 def verify_output(path: str, expected_min_duration: float):
     """用 ffprobe 验证输出视频"""
     result = subprocess.run(
@@ -333,5 +388,8 @@ if __name__ == "__main__":
     print("=== 7) 5.1 声道源渲染（aformat=channel_layouts=stereo 兜底）===")
     out6 = test_5_1_audio_source()
     verify_output(out6, expected_min_duration=1.5)
+
+    print("=== 8) FrameSelectDialog 抽帧 + 选帧（Phase 2.2）===")
+    test_frame_select_dialog()
 
     print("\n[ALL TESTS PASSED]")

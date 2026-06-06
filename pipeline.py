@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -248,12 +249,18 @@ def trim_durations(project: Project) -> List[float]:
 # ----------------------------- 构造 filter_complex -----------------------------
 
 def _clip_v_filter(clip: Clip, target_w: int, target_h: int, target_fps: int) -> str:
-    """单 clip 视频处理：trim + 变速 + 重置时间戳 + 统一分辨率 + 强制 CFR"""
-    start = max(0.0, clip.start)
+    """单 clip 视频处理：trim + 变速 + 重置时间戳 + 统一分辨率 + 强制 CFR
+
+    配合 render() 的 input seek (`-ss <clip.start>` before `-i`)：input 已经在
+    clip.start 位置了，所以 trim 用相对时间 0..(end-start) 来裁出这一段。
+    这样长视频里晚的片段不会因为 trim filter 而从头解码整个源文件。
+    """
     if clip.end > 0:
-        trim = f"trim=start={start}:end={clip.end},setpts=PTS-STARTPTS"
+        dur = max(0.0, clip.end - clip.start)
+        trim = f"trim=start=0:end={dur:.4f},setpts=PTS-STARTPTS"
     else:
-        trim = f"trim=start={start},setpts=PTS-STARTPTS"
+        # end=0 = 到末尾
+        trim = f"trim=start=0,setpts=PTS-STARTPTS"
     setpts = f"setpts=PTS/{clip.speed}"
     # 统一分辨率（xfade 要求）+ SAR + CFR
     scale = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={target_fps}"
@@ -266,11 +273,14 @@ def _clip_a_filter(clip: Clip) -> str:
     5.1 环绕声源不强制 channel layout 的话，concat 滤镜会报
     "Unknown channel layouts not supported"。统一下混到 stereo
     是个人视频工具的合理默认。
+
+    配合 render() 的 input seek：atrim 用相对时间 0..(end-start)。
     """
     if clip.end > 0:
-        trim = f"atrim=start={max(0.0, clip.start)}:end={clip.end},asetpts=PTS-STARTPTS"
+        dur = max(0.0, clip.end - clip.start)
+        trim = f"atrim=start=0:end={dur:.4f},asetpts=PTS-STARTPTS"
     else:
-        trim = f"atrim=start={max(0.0, clip.start)},asetpts=PTS-STARTPTS"
+        trim = f"atrim=start=0,asetpts=PTS-STARTPTS"
     return f"{trim},{atempo_chain(clip.speed)},aformat=channel_layouts=stereo"
 
 
@@ -428,8 +438,21 @@ def _build_with_bgm(
 ProgressCB = Callable[[float, str], None]
 
 
-def render(project: Project, progress: Optional[ProgressCB] = None) -> str:
-    """主入口：渲染整个项目，返回输出文件路径。"""
+def render(
+    project: Project,
+    progress: Optional[ProgressCB] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> str:
+    """主入口：渲染整个项目，返回输出文件路径。
+
+    stop_event: threading.Event；被设置时，render 会尽快 kill ffmpeg 子进程并 raise
+    RuntimeError("渲染被用户停止")。可选。
+    """
+    ffmpeg, _ = find_ffmpeg()
+
+    # 0) 启动时检查 stop（如果用户在命令还没拼完时点了停止）
+    if stop_event and stop_event.is_set():
+        raise RuntimeError("渲染被用户停止")
     ffmpeg, _ = find_ffmpeg()
 
     # 1) 校验
@@ -463,7 +486,15 @@ def render(project: Project, progress: Optional[ProgressCB] = None) -> str:
 
     # 4) 拼装 ffmpeg 命令
     cmd: List[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info"]
-    for inp in input_paths:
+    # 每个 input 前面加 `-ss <最早用到的时间>`，避免从头解码整个源文件
+    # （对长视频里晚的片段尤其重要，比如 start=3525 时不加 -ss 就要解码 58 分钟才到）
+    for inp_idx, inp in enumerate(input_paths):
+        ss_time = 0.0
+        # 找这个 input 对应的 clip（按 input_idx 顺序，input_paths 顺序与 clips 顺序一致）
+        if inp_idx < len(project.clips):
+            ss_time = max(0.0, project.clips[inp_idx].start)
+        if ss_time > 0:
+            cmd += ["-ss", f"{ss_time:.3f}"]
         cmd += ["-i", inp]
     cmd += [
         "-filter_complex", filter_complex,
@@ -500,6 +531,13 @@ def render(project: Project, progress: Optional[ProgressCB] = None) -> str:
     try:
         for line in proc.stdout:  # type: ignore[union-attr]
             captured_lines.append(line)
+            # 检查停止事件
+            if stop_event and stop_event.is_set():
+                proc.kill()
+                proc.wait()
+                if progress:
+                    progress(0.0, "停止请求已发送，正在终止 ffmpeg...")
+                raise RuntimeError("渲染被用户停止")
             m = time_re.search(line)
             if m and total_dur > 0:
                 h, mm, ss = m.groups()
