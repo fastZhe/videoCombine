@@ -125,13 +125,38 @@ class Project:
 # ----------------------------- ffmpeg 工具函数 -----------------------------
 
 def find_ffmpeg() -> str:
-    """定位 ffmpeg / ffprobe 可执行文件"""
+    """定位 ffmpeg / ffprobe 可执行文件。
+
+    查找顺序：
+      1. 系统 PATH（开发模式：`brew install ffmpeg` 之后）
+      2. PyInstaller bundle 里的 ffmpeg-bin/ 子目录（打包后的 .app / .exe）
+    """
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
+    if ffmpeg and ffprobe:
+        return ffmpeg, ffprobe
+    # PyInstaller 打包后：sys._MEIPASS 指向 bundle 根；ffmpeg-bin/ 里放着 ffmpeg/ffprobe
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bin_dir = Path(meipass) / "ffmpeg-bin"
+        exe_ext = ".exe" if sys.platform.startswith("win") else ""
+        ffmpeg_p = bin_dir / f"ffmpeg{exe_ext}"
+        ffprobe_p = bin_dir / f"ffprobe{exe_ext}"
+        if ffmpeg_p.exists() and ffprobe_p.exists():
+            # 某些场景（macOS bundle 内的子进程）需要可执行权限；这里 chmod 一下保险
+            try:
+                ffmpeg_p.chmod(0o755)
+                ffprobe_p.chmod(0o755)
+            except Exception:
+                pass
+            return str(ffmpeg_p), str(ffprobe_p)
     if not ffmpeg:
-        raise RuntimeError("找不到 ffmpeg，请先 `brew install ffmpeg`")
+        raise RuntimeError(
+            "找不到 ffmpeg。开发模式请 `brew install ffmpeg`；"
+            "打包后的应用应自带 ffmpeg（在 ffmpeg-bin/ 子目录），请检查 bundle 是否完整。"
+        )
     if not ffprobe:
-        raise RuntimeError("找不到 ffprobe，请先 `brew install ffmpeg`")
+        raise RuntimeError("找不到 ffprobe（ffmpeg 同源）")
     return ffmpeg, ffprobe
 
 
@@ -293,11 +318,12 @@ def _clip_v_filter(clip: Clip, target_w: int, target_h: int, target_fps: int) ->
 
 
 def _clip_a_filter(clip: Clip) -> str:
-    """单 clip 音频处理：atrim + atempo + aformat（强制立体声让 concat 稳定）
+    """单 clip 音频处理：atrim + atempo + aresample + aformat
 
-    5.1 环绕声源不强制 channel layout 的话，concat 滤镜会报
-    "Unknown channel layouts not supported"。统一下混到 stereo
-    是个人视频工具的合理默认。
+    强制每个 clip 音频统一到 stereo / 44100 Hz：
+      - stereo：避免 5.1 环绕声源让 concat 报 "Unknown channel layouts"
+      - 44100 Hz：acrossfade 链要求相邻输入采样率一致；不统一会拒绝工作
+        或产生 sample drift（直接体现为 A/V 不同步）
 
     配合 render() 的 input seek：atrim 用相对时间 0..(end-start)。
     """
@@ -306,7 +332,10 @@ def _clip_a_filter(clip: Clip) -> str:
         trim = f"atrim=start=0:end={dur:.4f},asetpts=PTS-STARTPTS"
     else:
         trim = f"atrim=start=0,asetpts=PTS-STARTPTS"
-    return f"{trim},{atempo_chain(clip.speed)},aformat=channel_layouts=stereo"
+    return (
+        f"{trim},{atempo_chain(clip.speed)}"
+        f",aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    )
 
 
 def _build_no_bgm(
@@ -352,9 +381,23 @@ def _build_no_bgm(
                 offset = offset + durs[i] - td
             prev = out_lbl
 
-    # 3) 音频 concat
-    a_concat = "".join(f"[a{i}]" for i in range(n))
-    parts.append(f"{a_concat}concat=n={n}:v=0:a=1[aout];")
+    # 3) 音频 acrossfade 链：必须与视频 xfade 长度匹配！
+    # 视频用 xfade 串接时每对相邻 overlap `td` 秒 → 视频总长 = sum(durs) - td*(N-1)。
+    # 旧实现用 concat → 音频总长 = sum(durs)，比视频长 td*(N-1) 秒。
+    # 10 段 + 0.5s 转场 → 4.5s 漂移，越往后越明显。
+    # 改用 acrossfade 链（c1/c2=tri 对应视频的 fade linear）让音频同样 overlap `td`。
+    if n == 1:
+        # 单片段：直接 pass-through
+        parts.append("[a0]aresample=44100[aout];")
+    else:
+        prev = "a0"
+        for i in range(1, n):
+            cur = f"a{i}"
+            out_lbl = "aout" if i == n - 1 else f"ax{i}"
+            parts.append(
+                f"[{prev}][{cur}]acrossfade=d={td}:c1=tri:c2=tri[{out_lbl}];"
+            )
+            prev = out_lbl
 
     total_dur = durs[0] + sum(durs[1:]) - td * (n - 1)
     return "".join(parts), input_paths, total_dur
@@ -433,9 +476,19 @@ def _build_with_bgm(
                 offset = offset + durs[i] - td
             prev = out_lbl
 
-    # 3) 音频 concat -> [a_pre]
-    a_concat = "".join(f"[a{i}]" for i in range(n))
-    parts.append(f"{a_concat}concat=n={n}:v=0:a=1[a_pre];")
+    # 3) 音频 acrossfade 链 -> [a_pre]
+    # 配套视频 xfade：每对 overlap `td` 秒；否则音频比视频长 td*(N-1) 导致 A/V 漂移。
+    if n == 1:
+        parts.append("[a0]aresample=44100[a_pre];")
+    else:
+        prev = "a0"
+        for i in range(1, n):
+            cur = f"a{i}"
+            out_lbl = "a_pre" if i == n - 1 else f"ax{i}"
+            parts.append(
+                f"[{prev}][{cur}]acrossfade=d={td}:c1=tri:c2=tri[{out_lbl}];"
+            )
+            prev = out_lbl
 
     # 4) BGM 处理
     bgm_idx = n

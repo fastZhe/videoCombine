@@ -104,7 +104,17 @@ class SourcePlayerPane(QWidget):
         mark_box.addWidget(self.btn_mark_in)
         self.lbl_marks = QLabel("起点: —  终点: —  时长: —")
         self.lbl_marks.setStyleSheet("font-family: Menlo, monospace; font-size: 11px;")
-        mark_box.addWidget(self.lbl_marks, 1)
+        # 锁单行高度 + 锁固定宽度（最坏情况文本的宽度，避免数字长短变化时把"标终点"
+        # 按钮挤来挤去、把上方 slider 顶动）。最长可能的文本用 QFontMetrics 算出来。
+        from PySide6.QtCore import Qt as _Qt
+        longest_text = "起点: 99999.99s  终点: 99999.99s  时长: 99999.99s"
+        fm = self.lbl_marks.fontMetrics()
+        marks_w = fm.horizontalAdvance(longest_text) + 8  # 8px 内边距缓冲
+        self.lbl_marks.setFixedWidth(marks_w)
+        # 加 tooltip：窄到放不下时鼠标悬停看完整文本
+        self.lbl_marks.setToolTip(longest_text)
+        self.lbl_marks.setTextInteractionFlags(_Qt.TextSelectableByMouse)
+        mark_box.addWidget(self.lbl_marks, 0)  # stretch=0，宽度已被固定
         self.btn_mark_out = QPushButton("⏭ 标终点")
         self.btn_mark_out.clicked.connect(self._mark_out_at_current)
         mark_box.addWidget(self.btn_mark_out)
@@ -119,6 +129,9 @@ class SourcePlayerPane(QWidget):
         self.spin_in.setSingleStep(self.NUDGE_STEP)
         self.spin_in.setEnabled(False)
         self.spin_in.valueChanged.connect(self._on_spin_in_changed)
+        # spin_in/out 在 disabled→enabled 时部分主题会微调 sizeHint；锁死策略防抖
+        self.spin_in.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.spin_in.setMinimumWidth(80)
         nudge_box.addWidget(self.spin_in)
         nudge_box.addWidget(QLabel("终点"))
         self.spin_out = QDoubleSpinBox()
@@ -127,6 +140,8 @@ class SourcePlayerPane(QWidget):
         self.spin_out.setSingleStep(self.NUDGE_STEP)
         self.spin_out.setEnabled(False)
         self.spin_out.valueChanged.connect(self._on_spin_out_changed)
+        self.spin_out.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.spin_out.setMinimumWidth(80)
         nudge_box.addWidget(self.spin_out)
         nudge_box.addStretch()
         v.addLayout(nudge_box)
@@ -136,12 +151,22 @@ class SourcePlayerPane(QWidget):
         self.btn_add.setStyleSheet("font-weight: bold; padding: 4px 12px;")
         self.btn_add.setEnabled(False)
         self.btn_add.clicked.connect(self._add_segment_to_timeline)
+        # 锁死 add 按钮的尺寸策略：disabled→enabled 时不会撑大/撑高
+        self.btn_add.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         add_box.addStretch()
         add_box.addWidget(self.btn_add)
         v.addLayout(add_box)
         self.lbl_status = QLabel("选中源视频以预览")
         self.lbl_status.setStyleSheet("color: #666; font-size: 11px;")
-        v.addWidget(self.lbl_status)
+        # 状态条也要锁固定宽度：避免状态文字变长变短把整个 SourcePlayerPane 的高度
+        # 顶起来。最长可能的文本用 QFontMetrics 算出来。
+        longest_status = "已添加: [99999.99s, 99999.99s)  标记已重置"  # 实际最长
+        fm_s = self.lbl_status.fontMetrics()
+        status_w = fm_s.horizontalAdvance(longest_status) + 8
+        self.lbl_status.setFixedWidth(status_w)
+        self.lbl_status.setMaximumHeight(self.lbl_status.sizeHint().height())
+        self.lbl_status.setToolTip(longest_status)
+        v.addWidget(self.lbl_status, 0, Qt.AlignLeft)
         # 播放器：必须显式 QAudioOutput（macOS 不设就没声）
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)

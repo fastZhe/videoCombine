@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import dataclasses
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
@@ -101,10 +103,14 @@ class ExportDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("导出视频")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
         self._source_w = source_w
         self._source_h = source_h
         self._source_fps = source_fps
+        # 平台默认编码器：macOS 走 VideoToolbox（5-10x 加速）。仅当用户没显式
+        # 改过编码器（仍是 libx264）时注入；如果上一次导出已选过别的，就保持。
+        if sys.platform == "darwin" and current.video_codec == "libx264":
+            current = dataclasses.replace(current, video_codec="h264_videotoolbox")
         self._build_ui(current)
 
     def _build_ui(self, current: OutputConfig):
@@ -207,6 +213,28 @@ class ExportDialog(QDialog):
         self.cmb_rate_mode.currentIndexChanged.connect(self._on_rate_mode_changed)
         self._on_rate_mode_changed(self.cmb_rate_mode.currentIndex())
 
+        # ---- 速度档快捷预设（推荐） ----
+        # 3 个按钮一键切到速度/平衡/质量档；按 macOS 选硬解/软解。
+        is_macos = (sys.platform == "darwin")
+        fast_codec = "h264_videotoolbox" if is_macos else "libx264"
+        presets = [
+            ("⚡ 速度优先",     fast_codec,   "ultrafast", 23, "crf"),
+            ("⚖ 平衡（推荐）", fast_codec,   "medium",    20, "crf"),
+            ("🎨 质量优先",     "libx264",    "slow",      18, "crf"),
+        ]
+        speed_box = QGroupBox("速度档（点一下自动设好编码器 / 速度 / 质量）")
+        speed_lay = QHBoxLayout(speed_box)
+        for label, codec, preset, crf, mode in presets:
+            btn = QPushButton(label)
+            btn.setStyleSheet("QPushButton { padding: 6px 12px; }")
+            btn.setToolTip(f"编码器={codec}, 速度={preset}, CRF={crf}")
+            btn.clicked.connect(
+                lambda _, c=codec, p=preset, crf=crf, m=mode: self._apply_speed_preset(c, p, crf, m)
+            )
+            speed_lay.addWidget(btn)
+        speed_lay.addStretch()
+        vid_form.addRow("", speed_box)
+
         # 像素格式
         self.cmb_pix = QComboBox()
         for label, code in PIX_FMTS:
@@ -283,6 +311,22 @@ class ExportDialog(QDialog):
         is_crf = (idx == 1)
         self.ed_bitrate.setEnabled(not is_crf)
         self.spin_crf.setEnabled(is_crf)
+
+    def _apply_speed_preset(self, codec: str, preset: str, crf: int, mode: str):
+        """速度档按钮：把编码器/preset/CRF/rate_mode 控件一次性设好。"""
+        # 编码器
+        for i in range(self.cmb_vcodec.count()):
+            if self.cmb_vcodec.itemData(i) == codec:
+                self.cmb_vcodec.setCurrentIndex(i)
+                break
+        # preset
+        if preset in PRESETS:
+            self.cmb_preset.setCurrentText(preset)
+        # 码率模式
+        idx = 1 if mode == "crf" else 0
+        self.cmb_rate_mode.setCurrentIndex(idx)
+        # CRF 值
+        self.spin_crf.setValue(crf)
 
     def _on_accept(self):
         path = self.ed_path.text().strip()

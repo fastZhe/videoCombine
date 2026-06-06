@@ -6,16 +6,15 @@ Phase 2 待加：时间轴拖拽 + 帧级选择 + 预览
 """
 from __future__ import annotations
 
-import dataclasses
 import subprocess
 import sys
-import tempfile
 import threading
+import time
 from collections import Counter
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QObject, Signal, QSize
+from PySide6.QtCore import Qt, QObject, Signal, QSize, QTimer, QSettings
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,7 +25,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -70,6 +68,7 @@ from gui_timeline import TimelineView
 from gui_frame_select import FrameSelectDialog
 from gui_source_player import SourcePlayerPane
 from gui_export import ExportDialog
+from gui_project_hub import ProjectHubDialog, add_recent_project
 
 
 # ---------------- 后台渲染 worker（避免阻塞 UI） ----------------
@@ -112,10 +111,138 @@ class MainWindow(QMainWindow):
         self._render_stop_event: Optional[threading.Event] = None
         # 源视频 ffprobe 缓存：path -> probe_video_info 返回的 dict
         self._info_cache: dict = {}
+        # 当前工程文件路径（None = 未保存的新项目）
+        self._project_path: Optional[str] = None
+        # 脏标记：是否有未保存的修改
+        self._dirty: bool = False
+        # 脏标记防抖定时器（拖时间轴/拖视频时频繁触发，去抖到 150ms）
+        self._dirty_timer = QTimer(self)
+        self._dirty_timer.setSingleShot(True)
+        self._dirty_timer.setInterval(150)
+        self._dirty_timer.timeout.connect(self._commit_dirty)
 
         self._build_ui()
         self._build_menu()
         self._connect_signals()
+        # 初始化标题（带"未保存"提示）
+        self._refresh_title()
+
+    # ---------- 窗口事件：关闭时提示未保存；首次显示时锁定 splitter 比例 ----------
+
+    def closeEvent(self, event):
+        """关闭前检查脏标记，弹保存对话框"""
+        if self._dirty:
+            ret = QMessageBox.question(
+                self, "未保存的修改",
+                "当前项目有未保存的修改，是否保存后再退出？\n\n"
+                "是 = 保存并退出\n"
+                "否 = 不保存直接退出\n"
+                "取消 = 不退出",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ret == QMessageBox.Cancel:
+                event.ignore()
+                return
+            if ret == QMessageBox.Yes:
+                if not self._save_project_interactive():
+                    # 用户在保存对话框里取消了 → 中断退出
+                    event.ignore()
+                    return
+        # 接受关闭
+        event.accept()
+
+    def showEvent(self, event):
+        """首次显示时强制 setSizes，把构造期写的初始比例落定（构造期父 layout 还没准备好会被覆盖）。"""
+        super().showEvent(event)
+        # 只在第一次显示时做一次（避免用户手动调好比例后被覆盖）
+        if not getattr(self, "_splitter_locked", False):
+            self._main_splitter.setSizes(self._main_splitter_sizes)
+            if hasattr(self, "_inner_splitter"):
+                self._inner_splitter.setSizes(self._inner_splitter_sizes)
+            self._splitter_locked = True
+
+    def _on_splitter_moved(self, _pos: int, _idx: int):
+        """主 splitter 用户拖动：记住新比例，下次 mutate 之后会用它恢复。"""
+        sizes = self._main_splitter.sizes()
+        # sizes 可能是 [0, ..., 0]（窗口还没分配大小）；跳过这种状态
+        if any(s > 0 for s in sizes):
+            self._main_splitter_sizes = list(sizes)
+
+    def _on_inner_splitter_moved(self, _pos: int, _idx: int):
+        """左栏内 splitter 用户拖动：记住源表/预览的高度比例。"""
+        if not hasattr(self, "_inner_splitter"):
+            return
+        sizes = self._inner_splitter.sizes()
+        if any(s > 0 for s in sizes):
+            self._inner_splitter_sizes = list(sizes)
+
+    def _restore_splitter_sizes(self):
+        """在可能改比例的操作之后调用，强制把比例恢复。"""
+        # 用 singleShot 0 延迟到本轮事件循环末：避免 Qt 在 mutate 期间覆盖我们写的值
+        QTimer.singleShot(0, lambda: self._main_splitter.setSizes(self._main_splitter_sizes))
+        if hasattr(self, "_inner_splitter"):
+            QTimer.singleShot(0, lambda: self._inner_splitter.setSizes(self._inner_splitter_sizes))
+
+    # ---------- 脏标记 ----------
+
+    def _mark_dirty(self):
+        """标记工程已修改（去抖到 150ms）。"""
+        self._dirty_timer.start()
+
+    def _commit_dirty(self):
+        """_dirty_timer 触发：真把 _dirty 置 True + 刷新标题。"""
+        if not self._dirty:
+            self._dirty = True
+            self._refresh_title()
+            self._refresh_status_project()
+
+    def _clear_dirty(self):
+        self._dirty = False
+        self._dirty_timer.stop()
+        self._refresh_title()
+
+    def _refresh_title(self):
+        """更新窗口标题：项目名 + 脏标记。"""
+        name = "未保存的项目" if self._project_path is None else Path(self._project_path).name
+        dirty_mark = " ●" if self._dirty else ""
+        self.setWindowTitle(f"视频切片拼接 — {name}{dirty_mark}  ·  video-combine")
+
+    def _refresh_status_project(self):
+        """状态栏左侧/中部显示当前项目名。"""
+        if not hasattr(self, "_lbl_status_project"):
+            return
+        if self._project_path is None:
+            txt = "项目：未保存" + (" ●" if self._dirty else "")
+        else:
+            txt = f"项目：{Path(self._project_path).name}" + (" ●" if self._dirty else "")
+        self._lbl_status_project.setText(txt)
+
+    def _save_project_interactive(self) -> bool:
+        """保存对话框走完后是否真的保存了（用户没取消）。True=已保存，False=取消。"""
+        self._sync_project_from_table()
+        f, _ = QFileDialog.getSaveFileName(
+            self, "保存工程", self._project_path or "",
+            "video-combine 工程 (*.vcproj.json);;JSON (*.json)"
+        )
+        if not f:
+            return False
+        # 自动补扩展名
+        if not Path(f).suffix:
+            f += ".vcproj.json"
+        try:
+            save_project(self.project, f)
+        except Exception as e:
+            QMessageBox.critical(self, "保存失败", str(e))
+            return False
+        self._project_path = f
+        self._clear_dirty()
+        self._refresh_title()
+        self._refresh_status_project()
+        self._add_recent_project(f)
+        self._log(f"工程已保存: {f}")
+        self.status.showMessage(f"已保存: {f}", 3000)
+        return True
 
     # ---------- UI 构造 ----------
 
@@ -123,6 +250,24 @@ class MainWindow(QMainWindow):
         m = self.menuBar()
         file_menu = m.addMenu("文件")
 
+        # === 项目级操作（在主流程最前面） ===
+        a_new_proj = QAction("📄 新建项目", self)
+        a_new_proj.setShortcut("Ctrl+N")
+        a_new_proj.triggered.connect(self.on_new_project)
+        file_menu.addAction(a_new_proj)
+
+        a_open_proj = QAction("📂 打开项目...", self)
+        a_open_proj.setShortcut("Ctrl+Shift+O")
+        a_open_proj.triggered.connect(self.on_open_project)
+        file_menu.addAction(a_open_proj)
+
+        # 最近项目子菜单（在填充时按当前 QSettings 重建）
+        self.menu_recent = file_menu.addMenu("🕐 最近项目")
+        self._rebuild_recent_menu()
+
+        file_menu.addSeparator()
+
+        # === 素材 / 工程保存（旧的"添加视频 / 保存工程 / 加载工程"功能） ===
         a_add = QAction("添加视频...", self)
         a_add.setShortcut("Ctrl+O")
         a_add.triggered.connect(self.on_add_videos)
@@ -132,11 +277,6 @@ class MainWindow(QMainWindow):
         a_save.setShortcut("Ctrl+S")
         a_save.triggered.connect(self.on_save_project)
         file_menu.addAction(a_save)
-
-        a_load = QAction("加载工程...", self)
-        a_load.setShortcut("Ctrl+L")
-        a_load.triggered.connect(self.on_load_project)
-        file_menu.addAction(a_load)
 
         file_menu.addSeparator()
 
@@ -206,8 +346,12 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 1)   # 源
         splitter.setStretchFactor(1, 3)   # 片段
         splitter.setStretchFactor(2, 2)   # 参数
-        splitter.setSizes([220, 600, 320])
-        # 锁定初始比例：用户拖动分隔条后比例仍按 stretch factor 自动分配
+        # 三栏初始比例：220/600/320（源/片段/参数）
+        # 用户拖动分隔条后由 splitterMoved 把新比例缓存到 _main_splitter_sizes，
+        # 然后在所有可能改 sizes 的时机（showEvent / 源表变化 / 渲染中等）强制 setSizes 回去。
+        self._main_splitter_sizes: List[int] = [220, 600, 320]
+        splitter.setSizes(self._main_splitter_sizes)
+        splitter.splitterMoved.connect(self._on_splitter_moved)
         self._main_splitter = splitter
         self.setCentralWidget(splitter)
 
@@ -234,10 +378,6 @@ class MainWindow(QMainWindow):
         self.txt_log.setAutoFillBackground(True)
         bot_lay.addWidget(self.txt_log, 1)
         h_bottom = QHBoxLayout()
-        self.btn_preview = QPushButton("生成预览")
-        self.btn_preview.setToolTip("低码率快速渲染（720p + 2M），约 1/4 时间")
-        self.btn_preview.clicked.connect(self.on_generate_preview)
-        h_bottom.addWidget(self.btn_preview)
         h_bottom.addStretch()
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setStyleSheet("background-color: #d32f2f; color: white; font-weight: bold; padding: 6px 18px;")
@@ -250,15 +390,12 @@ class MainWindow(QMainWindow):
         h_bottom.addWidget(self.btn_render)
         bot_lay.addLayout(h_bottom)
 
-        # 用 dock 放底部（可隐藏），内含 3 个 tab：进度/日志 + 预览 + 源信息
+        # 用 dock 放底部（可隐藏），内含 2 个 tab：进度/日志 + 源信息
         from PySide6.QtWidgets import QDockWidget, QTabWidget
         bottom_tabs = QTabWidget()
         bottom_tabs.setDocumentMode(False)
         bottom_tabs.setAutoFillBackground(True)
         bottom_tabs.addTab(bottom, "进度 / 日志")
-        from gui_preview import PreviewPane
-        self.preview_pane = PreviewPane(self)
-        bottom_tabs.addTab(self.preview_pane, "预览")
         # 源信息 tab：选中源视频时显示 ffprobe 结果
         src_info_widget = self._build_source_info_tab()
         bottom_tabs.addTab(src_info_widget, "源信息")
@@ -284,6 +421,10 @@ class MainWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("就绪")
+        # 状态栏左侧：当前项目名（带脏标记）
+        self._lbl_status_project = QLabel("项目：未保存")
+        self._lbl_status_project.setStyleSheet("color: #555; padding: 0 8px;")
+        self.status.addWidget(self._lbl_status_project)
         # 状态栏右侧：底部面板折叠按钮（默认折叠）
         self._btn_toggle_bottom = QToolButton()
         self._btn_toggle_bottom.setText("📋 日志 / 预览")
@@ -318,6 +459,23 @@ class MainWindow(QMainWindow):
         header.addWidget(self.b_add_seg)
         outer.addLayout(header)
 
+        # === 搜索框：按文件名（basename）实时过滤源表 ===
+        from PySide6.QtWidgets import QLineEdit
+        search_row = QHBoxLayout()
+        search_row.setSpacing(4)
+        self.edt_src_search = QLineEdit()
+        self.edt_src_search.setPlaceholderText("🔍  搜索源视频（按文件名）")
+        self.edt_src_search.setClearButtonEnabled(True)
+        self.edt_src_search.setMaximumHeight(28)
+        self.edt_src_search.textChanged.connect(self._on_src_search_changed)
+        search_row.addWidget(self.edt_src_search, 1)
+        self.lbl_src_search_count = QLabel("")
+        self.lbl_src_search_count.setStyleSheet("color: #888; font-size: 11px;")
+        self.lbl_src_search_count.setMinimumWidth(50)
+        self.lbl_src_search_count.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        search_row.addWidget(self.lbl_src_search_count)
+        outer.addLayout(search_row)
+
         # 源表
         from PySide6.QtWidgets import QSizePolicy as _QSP2
         self.src_table = QTableWidget(0, 3)
@@ -329,26 +487,39 @@ class MainWindow(QMainWindow):
         self.src_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.src_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.src_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        # 高度限制：避免加了一堆源后把播放器挤没了
-        self.src_table.setSizePolicy(_QSP2.Ignored, _QSP2.Expanding)
-        self.src_table.setMinimumHeight(120)
-        self.src_table.setMaximumHeight(280)
+        # 高度策略：去掉 setMaximumHeight 限制，让下方的垂直 splitter 自由分配高度；
+        # 仅保留最小高度防止被拖到 0。
+        self.src_table.setSizePolicy(_QSP2.Expanding, _QSP2.Expanding)
+        self.src_table.setMinimumHeight(80)
         # 右键菜单：弹出"打开所在文件夹 / 删除"
         self.src_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.src_table.customContextMenuRequested.connect(self._on_src_table_context_menu)
-        outer.addWidget(self.src_table)
 
-        # 分隔线
-        sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setFrameShadow(QFrame.Sunken)
-        outer.addWidget(sep)
-
-        # 源视频播放器（就放在源表下面，固定最小高度；源播放器的全屏功能照旧用独立窗口）
+        # 源视频播放器段（label + 播放器，合一个 widget 放进 splitter 下半）
         player_box_label = QLabel("源视频预览（选中上方行加载）")
         player_box_label.setStyleSheet("color: #555; font-size: 11px;")
-        outer.addWidget(player_box_label)
-        outer.addWidget(self.source_player, 1)  # stretch=1 让播放器占据剩余空间
+        player_section = QWidget()
+        player_lay = QVBoxLayout(player_section)
+        player_lay.setContentsMargins(0, 4, 0, 0)
+        player_lay.setSpacing(4)
+        player_lay.addWidget(player_box_label)
+        player_lay.addWidget(self.source_player, 1)
+        # 播放器需要至少 250px（视频 180 + 控件 ~70）
+        player_section.setMinimumHeight(250)
+
+        # === 垂直 splitter：源表 ↔ 源视频预览（可拖动调整边界）===
+        self._inner_splitter = QSplitter(Qt.Vertical)
+        self._inner_splitter.setChildrenCollapsible(False)   # 不允许把任一侧拖到 0
+        self._inner_splitter.setHandleWidth(6)              # 分隔条明显一点
+        self._inner_splitter.addWidget(self.src_table)
+        self._inner_splitter.addWidget(player_section)
+        self._inner_splitter.setStretchFactor(0, 1)
+        self._inner_splitter.setStretchFactor(1, 1)
+        # 初始 200/280（源表 200，预览 280）。用户拖动后由 splitterMoved 缓存到 _inner_splitter_sizes
+        self._inner_splitter_sizes: List[int] = [200, 280]
+        self._inner_splitter.setSizes(self._inner_splitter_sizes)
+        self._inner_splitter.splitterMoved.connect(self._on_inner_splitter_moved)
+        outer.addWidget(self._inner_splitter, 1)  # 左栏 stretch=1 占据剩余高度
         return pane
 
     def _build_source_info_tab(self) -> QWidget:
@@ -563,6 +734,8 @@ class MainWindow(QMainWindow):
         self.project.sources.append(SourceVideo(path=path))
         self._append_src_row(path)
         self._log(f"添加源视频: {Path(path).name}")
+        self._mark_dirty()
+        self._restore_splitter_sizes()
         return True
 
     def _append_src_row(self, path: str):
@@ -605,6 +778,8 @@ class MainWindow(QMainWindow):
             self.src_table.blockSignals(False)
         self._update_src_counts()
         self._update_add_segment_enabled()
+        # 应用当前搜索过滤（新加的行如果不符合搜索词会被隐藏）
+        self._apply_src_filter(self.edt_src_search.text())
         # blockSignals 期间 setCurrentCell 不会触发 itemSelectionChanged，
         # 所以主动刷一次详情区 + 源视频播放器（新加的视频自动显示信息和加载）
         self._show_source_info_for_current()
@@ -653,7 +828,11 @@ class MainWindow(QMainWindow):
         self._refresh_timeline()
         self._update_src_counts()
         self._update_add_segment_enabled()
+        # 重新应用搜索过滤（行数变了，匹配数要刷新）
+        self._apply_src_filter(self.edt_src_search.text())
         self._log(f"删除源视频: {Path(path).name}（连带 {n_clips} 个片段）")
+        self._mark_dirty()
+        self._restore_splitter_sizes()
 
     def _update_src_counts(self):
         """根据当前 project.clips，刷新 src_table 的"段数"列"""
@@ -720,6 +899,42 @@ class MainWindow(QMainWindow):
     def _update_add_segment_enabled(self):
         """源表有选中行时启用"添加片段"按钮"""
         self.b_add_seg.setEnabled(self.src_table.currentRow() >= 0)
+
+    # ---------- 源表搜索 / 过滤 ----------
+
+    def _on_src_search_changed(self, text: str):
+        """搜索框文字变化时调用：按文件名（basename）大小写不敏感地过滤源表。"""
+        self._apply_src_filter(text)
+
+    def _apply_src_filter(self, query: str):
+        """按 query 过滤源表。空 query = 显示全部。"""
+        q = (query or "").strip().lower()
+        total = self.src_table.rowCount()
+        if total == 0:
+            self.lbl_src_search_count.setText("")
+            return
+        matched = 0
+        for row in range(total):
+            item = self.src_table.item(row, 0)
+            if item is None:
+                continue
+            name = (item.text() or "").lower()
+            # 子串匹配（大小写不敏感；中文天然 OK）
+            show = (q == "") or (q in name)
+            if not self.src_table.isRowHidden(row) == (not show):
+                self.src_table.setRowHidden(row, not show)
+            if show:
+                matched += 1
+        # 计数：仅在有过滤词时显示
+        if q:
+            self.lbl_src_search_count.setText(f"{matched} / {total}")
+            self.lbl_src_search_count.setStyleSheet(
+                "color: #1976d2; font-size: 11px; font-weight: bold;"
+                if matched == 0 else
+                "color: #888; font-size: 11px;"
+            )
+        else:
+            self.lbl_src_search_count.setText(f"共 {total}")
 
     # ---------- 源视频详情（ffprobe） ----------
 
@@ -805,6 +1020,7 @@ class MainWindow(QMainWindow):
         self._refresh_timeline()
         self._update_src_counts()
         self._log(f"添加片段: {Path(path).name} (从 {new_start}s 开始)")
+        self._mark_dirty()
 
     def _on_source_selection_changed(self):
         """源表选中行变化 → 源视频播放器加载该视频。"""
@@ -827,6 +1043,7 @@ class MainWindow(QMainWindow):
         self._refresh_timeline()
         self._update_src_counts()
         self._log(f"已从源添加片段: {Path(path).name} [{start:.2f}s, {end:.2f}s)")
+        self._mark_dirty()
 
     def _on_source_player_fullscreen(self, is_full: bool):
         """源播放器全屏切换：现在由 SourcePlayerPane 内部用独立 QMainWindow 处理。
@@ -846,6 +1063,8 @@ class MainWindow(QMainWindow):
         """按 project.clips 当前顺序重建时间轴。"""
         self.timeline.set_clips(self.project.clips, get_dur_fn=self._get_clip_dur)
         self._update_timeline_summary()
+        # 时间轴里内容多了之后，splitter 可能把左/右栏挤小；restore 一下
+        self._restore_splitter_sizes()
 
     def _update_timeline_summary(self):
         """刷新时间轴摘要：总段数 / 总输出时长 / 每段明细。"""
@@ -907,6 +1126,7 @@ class MainWindow(QMainWindow):
         self.project.clips.insert(insert_at, clip)
         self._refresh_timeline()
         self._log(f"片段重排: {old_row} → {new_row}")
+        self._mark_dirty()
 
     def _on_clip_start_or_end_changed(self, row: int, _value: float):
         """时间轴里片段的 start 或 end 被改。Clip 对象已被 scene 直接改好，这里 rebuild。"""
@@ -914,6 +1134,8 @@ class MainWindow(QMainWindow):
             self._refresh_timeline()
             c = self.project.clips[row]
             self._log(f"片段 {row} 已更新: [{c.start}s, {c.end if c.end > 0 else 'end'})")
+            # 拖时间轴会高频触发，去抖由 _mark_dirty 处理
+            self._mark_dirty()
 
     def _on_clip_double_clicked(self, row: int):
         """双击片段 → 打开帧选择弹窗（一次完成起止设置，不需要中间选"起点/终点"）。"""
@@ -940,6 +1162,7 @@ class MainWindow(QMainWindow):
             clip.end = new_end
             self._refresh_timeline()
             self._log(f"片段 {row} 更新: [{new_start}s, {new_end if new_end > 0 else 'end'})")
+            self._mark_dirty()
 
     def _on_clip_context_menu(self, row: int, screen_pos):
         """右键片段弹菜单：倍速 / 删除。"""
@@ -962,6 +1185,7 @@ class MainWindow(QMainWindow):
             self.project.clips[row].speed = speed
             self._refresh_timeline()
             self._log(f"片段 {row} 倍速 → {speed}x")
+            self._mark_dirty()
 
     def _delete_clip(self, row: int):
         if 0 <= row < len(self.project.clips):
@@ -969,6 +1193,7 @@ class MainWindow(QMainWindow):
             self._refresh_timeline()
             self._update_src_counts()
             self._log(f"删除片段 {row}")
+            self._mark_dirty()
 
     def _delete_selected_clip(self):
         """时间轴上没 selectedItems API 的简单版：删最后一个。"""
@@ -1035,34 +1260,177 @@ class MainWindow(QMainWindow):
 
     # ---------- 工程文件 ----------
 
+    def on_new_project(self):
+        """新建项目：先检查当前 dirty 状态，让用户选择保存/丢弃/取消。"""
+        if self._dirty:
+            ret = QMessageBox.question(
+                self, "未保存的修改",
+                "当前项目有未保存的修改。新建项目前是否先保存？\n\n"
+                "是 = 保存后新建\n"
+                "否 = 不保存直接新建\n"
+                "取消 = 不新建",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ret == QMessageBox.Cancel:
+                return
+            if ret == QMessageBox.Yes:
+                if not self._save_project_interactive():
+                    return  # 用户在保存对话框里取消了
+        self.open_project(None)
+
+    def on_open_project(self):
+        """打开项目：先检查 dirty，再弹文件选择对话框。"""
+        if self._dirty:
+            ret = QMessageBox.question(
+                self, "未保存的修改",
+                "当前项目有未保存的修改。打开其他项目前是否先保存？\n\n"
+                "是 = 保存后打开\n"
+                "否 = 不保存直接打开\n"
+                "取消 = 不打开",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ret == QMessageBox.Cancel:
+                return
+            if ret == QMessageBox.Yes:
+                if not self._save_project_interactive():
+                    return
+        f, _ = QFileDialog.getOpenFileName(
+            self, "打开项目", "",
+            "video-combine 工程 (*.vcproj.json *.json);;所有文件 (*.*)"
+        )
+        if not f:
+            return
+        self.open_project(f)
+
+    def open_project(self, path: Optional[str]):
+        """真正的"载入/新建项目"入口。
+
+        - path is None: 新建空项目
+        - path is str:  从这个 path 加载
+        """
+        if path is not None:
+            try:
+                proj = load_project(path)
+            except Exception as e:
+                QMessageBox.critical(self, "加载失败", f"无法加载项目：\n{path}\n\n{e}")
+                return
+            self._load_project_to_ui(proj)
+            self._project_path = path
+            self._add_recent_project(path)
+            self._log(f"工程已打开: {path}")
+            self.status.showMessage(f"已打开: {path}", 3000)
+        else:
+            # 新建空项目
+            self.project = Project()
+            self._info_cache.clear()
+            # 清空 UI
+            self.src_table.blockSignals(True)
+            try:
+                self.src_table.setRowCount(0)
+            finally:
+                self.src_table.blockSignals(False)
+            self.project.clips = []
+            self._refresh_timeline()
+            self._update_src_counts()
+            self._clear_source_info()
+            # 控件重置成默认
+            self.cmb_transition.setCurrentText("fade")
+            self.spn_trans_dur.setValue(0.5)
+            self.chk_bgm.setChecked(False)
+            self.edt_bgm_path.setText("")
+            self.spn_bgm_vol.setValue(0.5)
+            self.spn_bgm_fi.setValue(1.0)
+            self.spn_bgm_fo.setValue(1.0)
+            self.edt_out_path.setText("output.mp4")
+            self.cmb_res.setCurrentText("1280x720")
+            self.spn_fps.setValue(30)
+            self.edt_bitrate.setText("8M")
+            self._project_path = None
+            self._log("已新建空项目")
+            self.status.showMessage("新建空项目", 3000)
+        self._clear_dirty()
+        self._refresh_title()
+        self._refresh_status_project()
+        self._restore_splitter_sizes()
+
+    def _add_recent_project(self, path: str):
+        """把一个 path 加到最近项目（持久化 + 刷新菜单）。"""
+        add_recent_project(path)
+        self._rebuild_recent_menu()
+
+    def _rebuild_recent_menu(self):
+        """按 QSettings 里的最近列表重建"最近项目"子菜单。"""
+        from gui_project_hub import load_recent_projects
+        self.menu_recent.clear()
+        items = load_recent_projects()
+        if not items:
+            empty = self.menu_recent.addAction("（暂无）")
+            empty.setEnabled(False)
+            return
+        for d in items:
+            path = d.get("path", "")
+            name = d.get("name", Path(path).name)
+            exists_mark = "" if Path(path).exists() else " ⚠"
+            act = self.menu_recent.addAction(f"{name}{exists_mark}")
+            act.setToolTip(path)
+            act.triggered.connect(lambda checked=False, p=path: self._open_recent_path(p))
+        self.menu_recent.addSeparator()
+        clear = self.menu_recent.addAction("清空最近列表")
+        clear.triggered.connect(self._clear_recent_projects)
+
+    def _open_recent_path(self, path: str):
+        if not Path(path).exists():
+            QMessageBox.warning(self, "文件不存在", f"找不到项目文件：\n{path}")
+            return
+        if self._dirty:
+            ret = QMessageBox.question(
+                self, "未保存的修改",
+                "当前项目有未保存的修改。打开其他项目前是否先保存？",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ret == QMessageBox.Cancel:
+                return
+            if ret == QMessageBox.Yes:
+                if not self._save_project_interactive():
+                    return
+        self.open_project(path)
+
+    def _clear_recent_projects(self):
+        from gui_project_hub import save_recent_projects
+        save_recent_projects([])
+        self._rebuild_recent_menu()
+
+    # 旧的"保存工程"按钮 / 菜单：仍保留"另存为"语义
     def on_save_project(self):
         self._sync_project_from_table()
+        # 默认目录：当前工程所在目录（或上次保存目录）
+        if self._project_path:
+            start_dir = str(Path(self._project_path).parent)
+        else:
+            start_dir = ""
         f, _ = QFileDialog.getSaveFileName(
-            self, "保存工程", "", "video-combine 工程 (*.vcproj.json);;JSON (*.json)"
+            self, "保存工程", start_dir,
+            "video-combine 工程 (*.vcproj.json);;JSON (*.json)"
         )
         if not f:
             return
+        if not Path(f).suffix:
+            f += ".vcproj.json"
         try:
             save_project(self.project, f)
-            self._log(f"工程已保存: {f}")
-            self.status.showMessage(f"已保存: {f}", 3000)
         except Exception as e:
             QMessageBox.critical(self, "保存失败", str(e))
-
-    def on_load_project(self):
-        f, _ = QFileDialog.getOpenFileName(
-            self, "加载工程", "", "video-combine 工程 (*.vcproj.json);;JSON (*.json)"
-        )
-        if not f:
             return
-        try:
-            proj = load_project(f)
-        except Exception as e:
-            QMessageBox.critical(self, "加载失败", str(e))
-            return
-        self._load_project_to_ui(proj)
-        self._log(f"工程已加载: {f}")
-        self.status.showMessage(f"已加载: {f}", 3000)
+        self._project_path = f
+        self._add_recent_project(f)
+        self._clear_dirty()
+        self._refresh_title()
+        self._refresh_status_project()
+        self._log(f"工程已保存: {f}")
+        self.status.showMessage(f"已保存: {f}", 3000)
 
     def _load_project_to_ui(self, proj: Project):
         self.project = proj
@@ -1081,6 +1449,8 @@ class MainWindow(QMainWindow):
         self._update_src_counts()
         # 详情区清空
         self._clear_source_info()
+        # 重新应用搜索过滤（如果当前搜索词非空，新加的行要按它过滤）
+        self._apply_src_filter(self.edt_src_search.text())
 
         # 控件
         self.cmb_transition.setCurrentText(proj.transition.type)
@@ -1102,6 +1472,8 @@ class MainWindow(QMainWindow):
         self.spn_fps.setValue(proj.output.fps)
         self.edt_bitrate.setText(proj.output.video_bitrate)
         self._update_add_segment_enabled()
+        # 加载完后比例有可能被挤压，恢复一下
+        self._restore_splitter_sizes()
 
     # ---------- 渲染 ----------
 
@@ -1176,13 +1548,14 @@ class MainWindow(QMainWindow):
 
         # 启动后台渲染
         self.btn_render.setEnabled(False)
-        self.btn_preview.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.progress.setValue(0)
+        self.progress.setFormat("%p%  (00:00)")  # 重置进度条文字
         self.txt_log.clear()
         self._log(f"开始渲染 → {self.project.output.output_path}")
         self.status.showMessage("渲染中...")
-        self._render_mode = "main"
+        # 记录开始时间，渲染完成时算总耗时
+        self._render_start_time = time.monotonic()
 
         # 共享 stop_event：用户点停止 → set → 渲染线程下一轮检查时 kill ffmpeg
         self._render_stop_event = threading.Event()
@@ -1192,55 +1565,6 @@ class MainWindow(QMainWindow):
         self._render_worker.failed.connect(self._on_render_failed)
         self._render_worker.start()
 
-    def on_generate_preview(self):
-        """生成预览：用低码率临时副本快速渲染，完成后切到预览 tab 自动播放。"""
-        # 同样的前置校验
-        self._sync_project_from_table()
-        if not self.project.clips:
-            QMessageBox.warning(self, "无视频", "请先添加至少一个视频")
-            return
-        for c in self.project.clips:
-            if not Path(c.path).exists():
-                QMessageBox.warning(self, "找不到文件", f"文件不存在: {c.path}")
-                return
-        if self.project.bgm.enabled and self.project.bgm.path:
-            if not Path(self.project.bgm.path).exists():
-                QMessageBox.warning(self, "找不到 BGM", f"BGM 文件不存在: {self.project.bgm.path}")
-                return
-
-        # 构造低码率副本（720p + 2M，路径用 /tmp）
-        tmp_path = Path(tempfile.gettempdir()) / "video-combine-preview.mp4"
-        # 若已存在则换个名（避免 ffmpeg 覆盖）
-        if tmp_path.exists():
-            for i in range(1, 100):
-                cand = tmp_path.with_name(f"video-combine-preview-{i}.mp4")
-                if not cand.exists():
-                    tmp_path = cand
-                    break
-        preview_output = dataclasses.replace(
-            self.project.output,
-            resolution=(1280, 720),
-            video_bitrate="2M",
-            output_path=str(tmp_path),
-        )
-        preview_project = dataclasses.replace(self.project, output=preview_output)
-
-        # 启动后台渲染
-        self.btn_render.setEnabled(False)
-        self.btn_preview.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self.progress.setValue(0)
-        self.txt_log.clear()
-        self._log(f"开始预览渲染 → {tmp_path}  (低码率 720p + 2M)")
-        self.status.showMessage("预览渲染中...")
-        self._render_mode = "preview"
-
-        self._render_stop_event = threading.Event()
-        self._render_worker = RenderWorker(preview_project, stop_event=self._render_stop_event)
-        self._render_worker.progress.connect(self._on_render_progress)
-        self._render_worker.finished.connect(self._on_render_finished)
-        self._render_worker.failed.connect(self._on_render_failed)
-        self._render_worker.start()
 
     def _on_stop_render(self):
         """停止按钮：发信号给渲染线程，下一轮 ffmpeg 输出读取时会 kill 子进程。"""
@@ -1269,26 +1593,47 @@ class MainWindow(QMainWindow):
 
     def _on_render_progress(self, pct: float, msg: str):
         self.progress.setValue(int(pct * 100))
-        self._log(f"[{pct*100:5.1f}%] {msg}")
+        # 算已耗时（从 on_render 启动时算起）
+        elapsed = 0.0
+        start = getattr(self, "_render_start_time", None)
+        if start is not None:
+            elapsed = time.monotonic() - start
+        elapsed_str = self._format_duration(elapsed)
+        # 进度条文字里也带上耗时（QProgressBar 的 setFormat 接受 %p = 百分比）
+        self.progress.setFormat(f"%p%  (已耗时 {elapsed_str})")
+        self._log(f"[{pct*100:5.1f}%] {msg}  (已耗时 {elapsed_str})")
+        # 状态栏也带一下
+        self.status.showMessage(f"渲染中... {pct*100:.1f}%  (已耗时 {elapsed_str})")
 
     def _on_render_finished(self, out_path: str):
         self.btn_render.setEnabled(True)
-        self.btn_preview.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setText("停止")
         self.progress.setValue(100)
+        # 总耗时
+        elapsed = 0.0
+        start = getattr(self, "_render_start_time", None)
+        if start is not None:
+            elapsed = time.monotonic() - start
+        elapsed_str = self._format_duration(elapsed)
+        self.progress.setFormat(f"%p%  (总耗时 {elapsed_str})")
+        # 文件大小
+        size_str = "未知"
+        try:
+            size_bytes = Path(out_path).stat().st_size
+            size_str = self._format_bytes(size_bytes)
+        except OSError as e:
+            size_str = f"获取失败: {e}"
+        # log
         self._log(f"完成 → {out_path}")
+        self._log(f"  总耗时: {elapsed_str}")
+        self._log(f"  文件大小: {size_str}")
         # 自动 ffprobe 校验输出文件流情况（便于排查"没声音"之类问题）
         self._verify_output_streams(out_path)
-        mode = getattr(self, "_render_mode", "main")
-        if mode == "preview":
-            # 切到预览 tab + 加载
-            self._bottom_tabs.setCurrentWidget(self.preview_pane)
-            self.preview_pane.load_and_play(out_path)
-            self.status.showMessage(f"预览就绪: {out_path}", 5000)
-        else:
-            self.status.showMessage(f"完成: {out_path}", 8000)
-            QMessageBox.information(self, "渲染完成", f"输出文件:\n{out_path}")
+        self.status.showMessage(
+            f"完成: {out_path}  ·  耗时 {elapsed_str}  ·  {size_str}", 8000,
+        )
+        self._show_render_done_dialog(out_path, elapsed_str, size_str)
 
     def _verify_output_streams(self, out_path: str):
         """用 ffprobe 校验输出文件的音视频流情况，log 出来便于排查。"""
@@ -1319,7 +1664,6 @@ class MainWindow(QMainWindow):
 
     def _on_render_failed(self, err: str):
         self.btn_render.setEnabled(True)
-        self.btn_preview.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setText("停止")
         self.progress.setValue(0)
@@ -1338,13 +1682,69 @@ class MainWindow(QMainWindow):
     def _log(self, msg: str):
         self.txt_log.append(msg)
 
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        """把秒数格式化成 'MM:SS'（> 1 小时用 'H:MM:SS'）。"""
+        s = max(0, int(seconds))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        if h > 0:
+            return f"{h}:{m:02d}:{sec:02d}"
+        return f"{m:02d}:{sec:02d}"
+
+    @staticmethod
+    def _format_bytes(n: int) -> str:
+        """字节数 → '234.5 MB' / '1.20 GB'。"""
+        size = float(n)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if size < 1024.0:
+                if unit == "B":
+                    return f"{int(size)} {unit}"
+                return f"{size:.2f} {unit}"
+            size /= 1024.0
+        return f"{size:.2f} PB"
+
+    def _show_render_done_dialog(self, out_path: str, elapsed_str: str, size_str: str):
+        """渲染完成弹窗：路径 + 耗时 + 大小 + 三个动作按钮。"""
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("渲染完成")
+        box.setText("视频已渲染完成")
+        box.setInformativeText(
+            f"路径: {out_path}\n"
+            f"耗时: {elapsed_str}\n"
+            f"大小: {size_str}"
+        )
+        # 三个自定义按钮
+        btn_reveal = box.addButton("📂 在 Finder 中显示", QMessageBox.ActionRole)
+        btn_copy = box.addButton("📋 复制路径", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Ok)
+        box.setDefaultButton(QMessageBox.Ok)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_reveal:
+            self._reveal_in_file_manager(out_path)
+        elif clicked is btn_copy:
+            QApplication.clipboard().setText(out_path)
+            self.status.showMessage("已复制路径到剪贴板", 3000)
+
 
 # ---------------- 入口 ----------------
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("video-combine")
+    app.setOrganizationName("videoCombine")
     win = MainWindow()
+    # 先弹项目中心（新建/打开/最近）。用户取消 → 退出 app。
+    # 父窗口设为 win 但 win 不显示，所以是"无主窗的模态"——选好后才 show 主窗口。
+    hub = ProjectHubDialog(parent=win)
+    if hub.exec() != QDialog.Accepted:
+        sys.exit(0)
+    path = hub.result_path()
+    # 选完之后才把项目内容加载到 win，再 show
+    win.open_project(path)
     win.show()
     sys.exit(app.exec())
 
