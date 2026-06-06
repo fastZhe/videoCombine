@@ -332,6 +332,53 @@ def test_frame_select_dialog():
     print(f"[OK] FrameSelectDialog 懒加载：start={new_start:.1f}s end={new_end:.1f}s\n")
 
 
+def test_source_player_pane():
+    """测试：SourcePlayerPane 标起点/标终点/添加到时间轴 流程。"""
+    import subprocess
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QTimer
+    from gui_source_player import SourcePlayerPane
+
+    src = TEST_DIR / "src_player_test.mp4"
+    if not src.exists():
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i",
+            "color=c=red:s=320x240:r=30:d=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src),
+        ], check=True, capture_output=True)
+
+    if QApplication.instance() is None:
+        app = QApplication(sys.argv)
+    else:
+        app = QApplication.instance()
+
+    pane = SourcePlayerPane()
+    pane.load_video(str(src))
+    app.processEvents()
+    # 直接调内部方法模拟 mark in/out（player 还没真正 ready，position 是 0）
+    pane._mark_in = 2.0
+    pane._mark_in_at_current()  # 用 current 0 覆盖 → 但我们的 mark_in 已经被 _update_marks_label 重置
+    # 改用直接调 setter
+    pane._mark_in = 2.0
+    pane._mark_out = 5.0
+    pane._update_marks_label()
+    assert pane._can_add(), "应能添加"
+    assert pane.btn_add.isEnabled()
+
+    # 收集 emit
+    received = []
+    pane.segmentAdded.connect(lambda s, e: received.append((s, e)))
+    pane._add_segment_to_timeline()
+    assert len(received) == 1
+    assert received[0] == (2.0, 5.0)
+    # 标记已重置
+    assert pane._mark_in < 0
+    assert pane._mark_out < 0
+    assert not pane.btn_add.isEnabled()
+    print(f"[OK] SourcePlayerPane: mark(2,5) → segmentAdded 触发 + 标记重置\n")
+
+
 def verify_output(path: str, expected_min_duration: float):
     """用 ffprobe 验证输出视频"""
     result = subprocess.run(
@@ -391,5 +438,8 @@ if __name__ == "__main__":
 
     print("=== 8) FrameSelectDialog 抽帧 + 选帧（Phase 2.2）===")
     test_frame_select_dialog()
+
+    print("=== 9) SourcePlayerPane 标起止 + 添加（Phase 2.4 后续）===")
+    test_source_player_pane()
 
     print("\n[ALL TESTS PASSED]")

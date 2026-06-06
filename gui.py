@@ -65,6 +65,7 @@ from pipeline import (
 from project import load_project, save_project
 from gui_timeline import TimelineView
 from gui_frame_select import FrameSelectDialog
+from gui_source_player import SourcePlayerPane
 
 
 # ---------------- 后台渲染 worker（避免阻塞 UI） ----------------
@@ -146,6 +147,32 @@ class MainWindow(QMainWindow):
         a_render.triggered.connect(self.on_render)
         run_menu.addAction(a_render)
 
+        view_menu = m.addMenu("视图")
+        a_toggle_player = QAction("源视频播放器", self)
+        a_toggle_player.setCheckable(True)
+        a_toggle_player.setChecked(True)
+        a_toggle_player.setShortcut("Ctrl+Shift+P")
+        a_toggle_player.triggered.connect(
+            lambda checked: self.dock_source_player.setVisible(checked)
+        )
+        # 反向同步：dock 关闭时菜单 uncheck
+        self.dock_source_player.visibilityChanged.connect(
+            lambda v: a_toggle_player.setChecked(v)
+        )
+        view_menu.addAction(a_toggle_player)
+        view_menu.addSeparator()
+        a_toggle_log = QAction("底部面板（进度/日志/预览/源信息）", self)
+        a_toggle_log.setCheckable(True)
+        a_toggle_log.setChecked(True)
+        a_toggle_log.setShortcut("Ctrl+Shift+L")
+        a_toggle_log.triggered.connect(
+            lambda checked: self.dock_bottom.setVisible(checked)
+        )
+        self.dock_bottom.visibilityChanged.connect(
+            lambda v: a_toggle_log.setChecked(v)
+        )
+        view_menu.addAction(a_toggle_log)
+
     def _build_ui(self):
         # 中央 splitter —— 三栏：源视频 / 拼接片段 / 参数（栏间分隔可拖）
         splitter = QSplitter(Qt.Horizontal)
@@ -158,6 +185,8 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 3)   # 片段
         splitter.setStretchFactor(2, 2)   # 参数
         splitter.setSizes([220, 600, 320])
+        # 锁定初始比例：用户拖动分隔条后比例仍按 stretch factor 自动分配
+        self._main_splitter = splitter
         self.setCentralWidget(splitter)
 
         # === 底部：进度 + 日志 ===
@@ -190,19 +219,42 @@ class MainWindow(QMainWindow):
         h_bottom.addWidget(self.btn_render)
         bot_lay.addLayout(h_bottom)
 
-        # 用 dock 放底部（可隐藏），内含 tab：进度/日志 + 预览播放器
+        # 用 dock 放底部（可隐藏），内含 3 个 tab：进度/日志 + 预览 + 源信息
         from PySide6.QtWidgets import QDockWidget, QTabWidget
         bottom_tabs = QTabWidget()
         bottom_tabs.addTab(bottom, "进度 / 日志")
         from gui_preview import PreviewPane
         self.preview_pane = PreviewPane(self)
         bottom_tabs.addTab(self.preview_pane, "预览")
+        # 源信息 tab：选中源视频时显示 ffprobe 结果
+        src_info_widget = self._build_source_info_tab()
+        bottom_tabs.addTab(src_info_widget, "源信息")
         self._bottom_tabs = bottom_tabs
-        dock = QDockWidget("进度 / 日志 / 预览", self)
+        dock = QDockWidget("进度 / 日志 / 预览 / 源信息", self)
         dock.setWidget(bottom_tabs)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
         self.dock_bottom = dock
+
+        # === 源视频播放器 dock（浮窗，初始在主窗口右上角） ===
+        self.source_player = SourcePlayerPane()
+        self.dock_source_player = QDockWidget("源视频播放器（看视频选段）", self)
+        self.dock_source_player.setWidget(self.source_player)
+        self.dock_source_player.setFeatures(
+            QDockWidget.DockWidgetMovable
+            | QDockWidget.DockWidgetFloatable
+            | QDockWidget.DockWidgetClosable
+        )
+        # 初始位置：浮在主窗口右上方，默认 720x420
+        self.dock_source_player.setFloating(True)
+        self.dock_source_player.resize(720, 420)
+        # 浮窗初始位置：主窗口右侧 100px
+        main_geo = self.geometry()
+        self.dock_source_player.move(
+            main_geo.x() + main_geo.width() + 20,
+            main_geo.y() + 80,
+        )
+        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_source_player)
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
@@ -211,31 +263,65 @@ class MainWindow(QMainWindow):
     # ---------- 各栏构造 ----------
 
     def _build_sources_pane(self) -> QWidget:
-        """左栏：源视频列表（不可拖拽；选中后"添加片段"启用）"""
+        """左栏：源视频列表（播放器搬到独立 QDockWidget 浮窗）"""
         pane = QWidget()
-        lay = QVBoxLayout(pane)
-        lay.setContentsMargins(8, 8, 4, 8)
-        lay.addWidget(QLabel("源视频素材"))
+        outer = QVBoxLayout(pane)
+        outer.setContentsMargins(8, 8, 4, 8)
+        # 标题行：左标题 + 右按钮
+        header = QHBoxLayout()
+        header.addWidget(QLabel("源视频素材"))
+        header.addStretch()
+        # 显式"播放器"按钮（关掉播放器后能重新打开）
+        self.btn_show_player = QPushButton("播放器")
+        self.btn_show_player.setToolTip("显示/隐藏 源视频播放器浮窗（也可菜单 视图 → 源视频播放器 / Ctrl+Shift+P）")
+        self.btn_show_player.clicked.connect(
+            lambda: (self.dock_source_player.setVisible(not self.dock_source_player.isVisible()),
+                     self.dock_source_player.setFloating(True))
+        )
+        header.addWidget(self.btn_show_player)
+        b_add_src = QPushButton("+ 添加视频")
+        b_add_src.clicked.connect(self.on_add_videos)
+        header.addWidget(b_add_src)
+        self.b_add_seg = QPushButton("+ 添加片段")
+        self.b_add_seg.setToolTip("为选中的源视频添加一个片段（智能接续 start）")
+        self.b_add_seg.setEnabled(False)
+        self.b_add_seg.clicked.connect(self.on_add_segment)
+        header.addWidget(self.b_add_seg)
+        outer.addLayout(header)
 
+        # 源表（不再含播放器，固定高度不变化）
+        from PySide6.QtWidgets import QSizePolicy as _QSP2
         self.src_table = QTableWidget(0, 3)
         self.src_table.setHorizontalHeaderLabels(["文件", "段数", "操作"])
-        self.src_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        # 列宽策略：col 0（文件名）吃掉所有剩余空间填满，col 1+2 按内容自适应
+        # 这样无论表宽多少，3 列都占满整个宽度，没有空隙
+        self.src_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.src_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.src_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.src_table.setColumnWidth(0, 160)   # 初始宽度（可拖列边改）
         self.src_table.verticalHeader().setDefaultSectionSize(32)
         self.src_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.src_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.src_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        lay.addWidget(self.src_table, 1)
+        # 行数变化不撑高 splitter：sizePolicy 横向 Ignored、纵向 Expanding
+        self.src_table.setSizePolicy(_QSP2.Ignored, _QSP2.Expanding)
+        self.src_table.setMinimumHeight(120)
+        outer.addWidget(self.src_table, 1)
+        return pane
 
-        # 详情区（选中源后用 ffprobe 抓信息）
-        gb_info = QGroupBox("选中源视频信息")
-        f_info = QFormLayout(gb_info)
-        f_info.setLabelAlignment(Qt.AlignRight)
+    def _build_source_info_tab(self) -> QWidget:
+        """底部 dock 的"源信息"tab：选中源时显示 ffprobe 详情。"""
+        widget = QWidget()
+        lay = QVBoxLayout(widget)
+        lay.setContentsMargins(12, 12, 12, 12)
+        title = QLabel("选中源视频信息")
+        title.setStyleSheet("font-weight: bold; font-size: 13px;")
+        lay.addWidget(title)
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setContentsMargins(0, 8, 0, 0)
+        # 5 个 label
         self.lbl_info_name = QLabel("—")
-        # 限制最大宽度 + 长文件名 elide，避免把详情区撑得超宽
-        self.lbl_info_name.setMaximumWidth(220)
+        self.lbl_info_name.setMaximumWidth(400)
         self.lbl_info_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_info_res = QLabel("—")
         self.lbl_info_fps = QLabel("—")
@@ -244,40 +330,51 @@ class MainWindow(QMainWindow):
         for lbl in (self.lbl_info_res, self.lbl_info_fps, self.lbl_info_dur,
                     self.lbl_info_codec):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_info_name.setToolTip("")  # 选中后填入完整路径作为 tooltip
-        f_info.addRow("文件名:", self.lbl_info_name)
-        f_info.addRow("分辨率:", self.lbl_info_res)
-        f_info.addRow("帧率:", self.lbl_info_fps)
-        f_info.addRow("时长:", self.lbl_info_dur)
-        f_info.addRow("编码:", self.lbl_info_codec)
-        lay.addWidget(gb_info)
-
-        src_btns = QHBoxLayout()
-        b_add_src = QPushButton("添加视频")
-        b_add_src.clicked.connect(self.on_add_videos)
-        self.b_add_seg = QPushButton("添加片段")
-        self.b_add_seg.setToolTip("为选中的源视频添加一个片段（智能接续 start）")
-        self.b_add_seg.setEnabled(False)
-        self.b_add_seg.clicked.connect(self.on_add_segment)
-        src_btns.addWidget(b_add_src)
-        src_btns.addWidget(self.b_add_seg)
-        src_btns.addStretch()
-        lay.addLayout(src_btns)
-        return pane
+        self.lbl_info_name.setToolTip("")
+        form.addRow("文件名:", self.lbl_info_name)
+        form.addRow("分辨率:", self.lbl_info_res)
+        form.addRow("帧率:", self.lbl_info_fps)
+        form.addRow("时长:", self.lbl_info_dur)
+        form.addRow("编码:", self.lbl_info_codec)
+        lay.addLayout(form)
+        lay.addStretch()
+        return widget
 
     def _build_clips_pane(self) -> QWidget:
-        """中栏：拼接片段列表（可拖拽重排）"""
+        """中栏：拼接片段摘要 + 可视化时间轴 + 操作按钮"""
         pane = QWidget()
         lay = QVBoxLayout(pane)
         lay.setContentsMargins(4, 8, 4, 8)
         lay.addWidget(QLabel("拼接片段（顺序=拼接顺序；拖块中间重排，拖边缘改起止，双击选帧，右键菜单）"))
 
-        # 可视化时间轴
-        self.timeline = TimelineView()
-        lay.addWidget(self.timeline, 1)
-        # 信号连接（在 _connect_signals 里做）
+        # 摘要条：总段数 / 总输出时长 / 每段明细
+        from PySide6.QtWidgets import QScrollArea as _QSA
+        gb_summary = QGroupBox("摘要")
+        s_lay = QVBoxLayout(gb_summary)
+        s_lay.setContentsMargins(6, 4, 6, 4)
+        self.lbl_summary_top = QLabel("共 0 段 / 总输出时长 0.0s")
+        self.lbl_summary_top.setStyleSheet("font-weight: bold;")
+        s_lay.addWidget(self.lbl_summary_top)
+        # 每段明细用滚动区放（多段时方便看）
+        self.lbl_clips_detail = QLabel("（空）")
+        self.lbl_clips_detail.setWordWrap(True)
+        self.lbl_clips_detail.setStyleSheet("color: #444; font-size: 11px; font-family: Menlo, monospace;")
+        self.lbl_clips_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        scroll = _QSA()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.lbl_clips_detail)
+        scroll.setFixedHeight(70)
+        s_lay.addWidget(scroll)
+        lay.addWidget(gb_summary)
 
-        # 下方操作按钮（保留"删除选中"以便在时间轴上选中后删除）
+        # 可视化时间轴（sizePolicy 设为 Ignored 锁高度，splitter 比例不变）
+        from PySide6.QtWidgets import QSizePolicy as _QSP
+        self.timeline = TimelineView()
+        self.timeline.setSizePolicy(_QSP.Ignored, _QSP.Expanding)
+        self.timeline.setMinimumHeight(200)
+        lay.addWidget(self.timeline, 1)
+
+        # 下方操作按钮
         clip_btns = QHBoxLayout()
         b_del = QPushButton("删除选中片段")
         b_del.clicked.connect(self._delete_selected_clip)
@@ -368,14 +465,21 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self):
         # === 源视频表信号 ===
-        # 选中行变化 → 更新"添加片段"按钮可用性 + 详情区
+        # 选中行变化 → 更新"添加片段"按钮可用性 + 详情区 + 源视频播放器加载
         self.src_table.itemSelectionChanged.connect(self._update_add_segment_enabled)
         self.src_table.itemSelectionChanged.connect(self._show_source_info_for_current)
+        self.src_table.itemSelectionChanged.connect(self._on_source_selection_changed)
         # 行增/删 → 也更新按钮可用性
         self.src_table.model().rowsInserted.connect(lambda *_: self._update_add_segment_enabled())
         self.src_table.model().rowsRemoved.connect(lambda *_: self._update_add_segment_enabled())
         # 行增/删 → 清掉详情区
         self.src_table.model().rowsRemoved.connect(lambda *_: self._show_source_info_for_current())
+        # 源视频播放器 → 添加新片段到时间轴
+        self.source_player.segmentAdded.connect(self._on_source_segment_added)
+        # 源视频播放器 → 全屏预览切换
+        self.source_player.fullscreenToggled.connect(self._on_source_player_fullscreen)
+        # 源视频播放器 → 视频比例变化（让 dock 按比例 resize）
+        self.source_player.videoAspectChanged.connect(self._on_source_player_aspect_changed)
 
         # === 时间轴信号 ===
         self.timeline.clipReordered.connect(self._on_clip_reordered)
@@ -439,8 +543,9 @@ class MainWindow(QMainWindow):
         self._update_src_counts()
         self._update_add_segment_enabled()
         # blockSignals 期间 setCurrentCell 不会触发 itemSelectionChanged，
-        # 所以主动刷一次详情区（新加的视频自动显示信息）
+        # 所以主动刷一次详情区 + 源视频播放器（新加的视频自动显示信息和加载）
         self._show_source_info_for_current()
+        self._on_source_selection_changed()
 
     def _remove_source_row(self, row: int):
         """删除一个源视频（同时删除其所有片段，弹 confirm）"""
@@ -589,11 +694,112 @@ class MainWindow(QMainWindow):
         self._update_src_counts()
         self._log(f"添加片段: {Path(path).name} (从 {new_start}s 开始)")
 
+    def _on_source_selection_changed(self):
+        """源表选中行变化 → 源视频播放器加载该视频。"""
+        r = self.src_table.currentRow()
+        if r < 0:
+            return
+        path_item = self.src_table.item(r, 0)
+        if path_item is None:
+            return
+        path = path_item.data(Qt.UserRole) or path_item.text()
+        if path:
+            self.source_player.load_video(path)
+
+    def _on_source_segment_added(self, start: float, end: float):
+        """源视频播放器点了"+ 添加到时间轴" → 用当前选中的源 + 标好的起止创建新片段。"""
+        path = self.source_player.current_path()
+        if not path:
+            return
+        self.project.clips.append(Clip(path=path, start=start, end=end, speed=1.0))
+        self._refresh_timeline()
+        self._update_src_counts()
+        self._log(f"已从源添加片段: {Path(path).name} [{start:.2f}s, {end:.2f}s)")
+
+    def _on_source_player_fullscreen(self, is_full: bool):
+        """源播放器全屏切换：dock 浮窗化 + showFullScreen()/showNormal()。"""
+        dock = self.dock_source_player
+        if is_full:
+            # 确保 dock 在浮窗态
+            if not dock.isFloating():
+                dock.setFloating(True)
+            # 视频比例 = dock 比例（先按比例 resize 再 fullscreen）
+            w_, h_ = self.source_player.video_size()
+            if w_ > 0 and h_ > 0:
+                # 目标 dock 宽 900 起步，按比例算高
+                target_w = 900
+                target_h = int(target_w * h_ / w_)
+                # 不超过主窗口大小
+                main_geo = self.geometry()
+                if target_h > main_geo.height() - 100:
+                    scale = (main_geo.height() - 100) / target_h
+                    target_h = int(target_h * scale)
+                    target_w = int(target_w * scale)
+                dock.resize(target_w, target_h)
+            dock.showFullScreen()
+        else:
+            dock.showNormal()
+        self.source_player.set_fullscreen_state(is_full)
+
+    def _on_source_player_aspect_changed(self, aspect: float):
+        """视频加载完：按当前 dock 宽 × 比例 算新高度，立即 resize。"""
+        if aspect <= 0:
+            return
+        dock = self.dock_source_player
+        if dock.isFullScreen() or not dock.isFloating():
+            return
+        # 普通浮窗态：按 dock 宽 resize 高
+        cur_w = dock.width()
+        cur_h = int(cur_w / aspect)
+        # 不让过高（受主窗口高度限制）
+        main_geo = self.geometry()
+        if cur_h > main_geo.height() - 100:
+            cur_h = main_geo.height() - 100
+            cur_w = int(cur_h * aspect)
+        dock.resize(cur_w, cur_h)
+
     # ---------- 时间轴操作 ----------
 
     def _refresh_timeline(self):
         """按 project.clips 当前顺序重建时间轴。"""
         self.timeline.set_clips(self.project.clips, get_dur_fn=self._get_clip_dur)
+        self._update_timeline_summary()
+
+    def _update_timeline_summary(self):
+        """刷新时间轴摘要：总段数 / 总输出时长 / 每段明细。"""
+        clips = self.project.clips
+        n = len(clips)
+        if n == 0:
+            self.lbl_summary_top.setText("共 0 段 / 总输出时长 0.0s")
+            self.lbl_clips_detail.setText("（空 —— 加源视频后点「+ 添加片段」或用源播放器标起止）")
+            return
+        # 总输出时长：sum(clip 物理时长 / speed)
+        total_out = 0.0
+        for c in clips:
+            if c.end > 0:
+                d = c.end - c.start
+            else:
+                d = max(0.0, self._get_clip_dur(c.path) - c.start)
+            total_out += max(0.0, d / c.speed)
+        self.lbl_summary_top.setText(f"共 {n} 段 / 总输出时长 {total_out:.2f}s")
+
+        # 每段明细（按时间轴顺序）
+        lines = []
+        for i, c in enumerate(clips, 1):
+            name = Path(c.path).name
+            in_s = f"{c.start:.1f}"
+            out_s = f"{c.end:.1f}" if c.end > 0 else "end"
+            # 物理时长 = end-start（end=0 时拿源时长）
+            if c.end > 0:
+                phys = c.end - c.start
+            else:
+                phys = max(0.0, self._get_clip_dur(c.path) - c.start)
+            out_dur = phys / c.speed
+            speed_s = f"@{c.speed:.1f}x" if c.speed != 1.0 else ""
+            lines.append(
+                f"{i:>2}. {name}  [{in_s}s, {out_s}s)  {out_dur:.1f}s  {speed_s}"
+            )
+        self.lbl_clips_detail.setText("\n".join(lines))
 
     def _get_clip_dur(self, path: str) -> float:
         """取视频源时长（用于 time=0 时的 end=0 兜底）。带缓存避免重复 ffprobe。"""

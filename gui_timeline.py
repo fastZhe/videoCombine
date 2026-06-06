@@ -165,21 +165,43 @@ class TimelineView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing)
         # 滚轮缩放
         self._zoom = 1.0
+        # 触摸板优化：scrollbar 步长加大让滑动更跟手
+        self.horizontalScrollBar().setSingleStep(30)
+        self.horizontalScrollBar().setPageStep(120)
 
     def wheelEvent(self, event):
-        # Ctrl+滚轮缩放；普通滚轮横向滚动
+        # Ctrl+Cmd + 滚轮：缩放
         if event.modifiers() & Qt.ControlModifier:
-            delta = event.angleDelta().y()
-            factor = 1.15 if delta > 0 else 1 / 1.15
-            self.scale(factor, 1.0)
-            self._zoom *= factor
-        else:
-            # 横向滚动（默认是垂直，改成水平）
-            delta = event.angleDelta().y()
-            hbar = self.horizontalScrollBar()
-            hbar.setValue(hbar.value() - delta)
+            # 优先 pixelDelta（trackpad），fallback angleDelta（鼠标）
+            delta = event.pixelDelta().y() or event.angleDelta().y()
+            if delta != 0:
+                factor = 1.15 if delta > 0 else 1 / 1.15
+                self.scale(factor, 1.0)
+                self._zoom *= factor
             event.accept()
             return
+        # Shift + 滚轮：水平滚动（兼容老习惯）
+        if event.modifiers() & Qt.ShiftModifier:
+            dx = event.pixelDelta().x() or event.angleDelta().x()
+            if dx != 0:
+                hbar = self.horizontalScrollBar()
+                hbar.setValue(hbar.value() - dx)
+            event.accept()
+            return
+        # 默认：垂直 swipe（trackpad）或垂直滚轮（鼠标）都映射为水平滚动
+        # 因为时间轴是水平的，垂直方向没用
+        pixel_x = event.pixelDelta().x()
+        pixel_y = event.pixelDelta().y()
+        angle_y = event.angleDelta().y()
+        if pixel_x != 0:
+            delta = pixel_x           # 横向 trackpad swipe
+        elif pixel_y != 0:
+            delta = pixel_y           # 纵向 trackpad swipe → 水平滚动
+        else:
+            delta = angle_y           # 鼠标滚轮
+        if delta != 0:
+            hbar = self.horizontalScrollBar()
+            hbar.setValue(hbar.value() - delta)
         event.accept()
 
     # ---- 公共 API ----
