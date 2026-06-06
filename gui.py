@@ -7,6 +7,7 @@ Phase 2 待加：时间轴拖拽 + 帧级选择 + 预览
 from __future__ import annotations
 
 import dataclasses
+import subprocess
 import sys
 import tempfile
 import threading
@@ -305,6 +306,9 @@ class MainWindow(QMainWindow):
         # 行数变化不撑高 splitter：sizePolicy 横向 Ignored、纵向 Expanding
         self.src_table.setSizePolicy(_QSP2.Ignored, _QSP2.Expanding)
         self.src_table.setMinimumHeight(120)
+        # 右键菜单：弹出"打开所在文件夹 / 删除"
+        self.src_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.src_table.customContextMenuRequested.connect(self._on_src_table_context_menu)
         outer.addWidget(self.src_table, 1)
         return pane
 
@@ -494,11 +498,21 @@ class MainWindow(QMainWindow):
 
     # ---------- 源视频操作 ----------
 
+    # 常见视频文件后缀（ffmpeg/ffprobe 全部能解析；QMediaPlayer 视系统编解码器而定）
+    VIDEO_FILE_FILTER = (
+        "常见视频 ("
+        "*.mp4 *.mov *.mkv *.avi *.m4v *.flv *.wmv *.ts *.m2ts "
+        "*.webm *.3gp *.3g2 *.rmvb *.rm *.vob *.mpg *.mpeg *.mpe *.ogv *.ogm "
+        "*.asf *.f4v *.dat"
+        ");;"
+        "所有文件 (*.*)"
+    )
+
     def on_add_videos(self):
         """添加视频：写文件对话框选文件 → 写入 sources（去重）"""
         files, _ = QFileDialog.getOpenFileNames(
             self, "选择视频文件", "",
-            "视频文件 (*.mp4 *.mov *.mkv *.avi *.m4v);;所有文件 (*.*)"
+            self.VIDEO_FILE_FILTER
         )
         for f in files:
             self._add_source(f)
@@ -532,10 +546,20 @@ class MainWindow(QMainWindow):
             item_count.setFlags(item_count.flags() & ~Qt.ItemIsEditable)
             self.src_table.setItem(row, 1, item_count)
 
-            # 删除按钮
-            btn = QPushButton("删除")
-            btn.clicked.connect(lambda _, r=row: self._remove_source_row(r))
-            self.src_table.setCellWidget(row, 2, btn)
+            # 操作列：两个按钮（打开位置 + 删除），放在小容器里
+            action_w = QWidget()
+            action_lay = QHBoxLayout(action_w)
+            action_lay.setContentsMargins(2, 2, 2, 2)
+            action_lay.setSpacing(4)
+            btn_reveal = QPushButton("📂")
+            btn_reveal.setToolTip("在文件管理器中显示（macOS Finder / Windows 资源管理器 / Linux 文件管理器）")
+            btn_reveal.setFixedWidth(30)
+            btn_reveal.clicked.connect(lambda _, p=path: self._reveal_in_file_manager(p))
+            action_lay.addWidget(btn_reveal)
+            btn_del = QPushButton("删除")
+            btn_del.clicked.connect(lambda _, r=row: self._remove_source_row(r))
+            action_lay.addWidget(btn_del)
+            self.src_table.setCellWidget(row, 2, action_w)
 
             self.src_table.setCurrentCell(row, 0)
         finally:
@@ -604,6 +628,55 @@ class MainWindow(QMainWindow):
             count_item = self.src_table.item(r, 1)
             if count_item is not None:
                 count_item.setText(f"{n} 段")
+
+    def _on_src_table_context_menu(self, pos):
+        """源表右键菜单：在文件管理器中显示 / 删除。"""
+        row = self.src_table.rowAt(pos.y())
+        if row < 0:
+            return
+        path_item = self.src_table.item(row, 0)
+        if path_item is None:
+            return
+        path = path_item.data(Qt.UserRole) or path_item.text()
+        menu = QMenu(self)
+        act_reveal = menu.addAction("📂 在文件管理器中显示")
+        act_reveal.triggered.connect(lambda: self._reveal_in_file_manager(path))
+        menu.addSeparator()
+        act_del = menu.addAction("删除")
+        act_del.triggered.connect(lambda: self._remove_source_row(row))
+        menu.exec(self.src_table.viewport().mapToGlobal(pos))
+
+    def _reveal_in_file_manager(self, path: str):
+        """在系统文件管理器中显示该文件（跨平台）。
+
+        - macOS: `open -R <path>` 唤起 Finder 并选中文件
+        - Windows: `explorer /select,<path>` 资源管理器选中
+        - Linux: `xdg-open <parent_dir>` 打开父目录（多数文件管理器不支持选中单文件）
+        """
+        p = Path(path)
+        if not p.exists():
+            QMessageBox.warning(self, "文件不存在", f"找不到文件:\n{path}")
+            return
+        abs_path = str(p.resolve())
+        try:
+            if sys.platform == "darwin":
+                # open -R 会在 Finder 中高亮选中文件
+                subprocess.Popen(["open", "-R", abs_path])
+            elif sys.platform.startswith("win"):
+                # Windows 下要确保 /select, 与路径之间无空格，用 list 传参即可
+                subprocess.Popen(["explorer", f"/select,{abs_path}"])
+            else:
+                # Linux / *BSD：直接打开父目录
+                subprocess.Popen(["xdg-open", str(p.parent.resolve())])
+            self._log(f"已在文件管理器中显示: {p.name}")
+        except FileNotFoundError as e:
+            QMessageBox.warning(
+                self, "打开失败",
+                f"找不到对应的系统命令:\n{e}\n\n"
+                f"请手动打开: {p.parent}",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "打开失败", str(e))
 
     def _update_add_segment_enabled(self):
         """源表有选中行时启用"添加片段"按钮"""
@@ -717,28 +790,13 @@ class MainWindow(QMainWindow):
         self._log(f"已从源添加片段: {Path(path).name} [{start:.2f}s, {end:.2f}s)")
 
     def _on_source_player_fullscreen(self, is_full: bool):
-        """源播放器全屏切换：dock 浮窗化 + showFullScreen()/showNormal()。"""
+        """源播放器全屏切换：现在由 SourcePlayerPane 内部用独立 QMainWindow 处理
+        （避免对浮窗态 QDockWidget 调 showFullScreen() 在 macOS 上不可靠）。
+        MainWindow 这边只做防御性回调（按钮文字同步），并保证 dock 在浮窗态。"""
         dock = self.dock_source_player
-        if is_full:
-            # 确保 dock 在浮窗态
-            if not dock.isFloating():
-                dock.setFloating(True)
-            # 视频比例 = dock 比例（先按比例 resize 再 fullscreen）
-            w_, h_ = self.source_player.video_size()
-            if w_ > 0 and h_ > 0:
-                # 目标 dock 宽 900 起步，按比例算高
-                target_w = 900
-                target_h = int(target_w * h_ / w_)
-                # 不超过主窗口大小
-                main_geo = self.geometry()
-                if target_h > main_geo.height() - 100:
-                    scale = (main_geo.height() - 100) / target_h
-                    target_h = int(target_h * scale)
-                    target_w = int(target_w * scale)
-                dock.resize(target_w, target_h)
-            dock.showFullScreen()
-        else:
-            dock.showNormal()
+        if is_full and not dock.isFloating():
+            dock.setFloating(True)
+        # 兜底：把按钮文字与内部状态对齐（正常情况下 _enter/_exit 已自行设置）
         self.source_player.set_fullscreen_state(is_full)
 
     def _on_source_player_aspect_changed(self, aspect: float):

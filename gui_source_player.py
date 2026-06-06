@@ -9,12 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, Qt, QUrl, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider,
-    QVBoxLayout, QWidget,
+    QDoubleSpinBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSizePolicy,
+    QSlider, QVBoxLayout, QWidget,
 )
 
 
@@ -40,8 +41,15 @@ class SourcePlayerPane(QWidget):
         self._mark_out: float = -1.0
         self._video_w: int = 0        # 视频原始宽
         self._video_h: int = 0        # 视频原始高
+        # 全屏状态：用一个独立的 QMainWindow 装 QVideoWidget，避免对浮窗态 QDockWidget
+        # 调 showFullScreen() 行为不可靠（macOS 上尤其）。
+        self._fs_window: Optional[QMainWindow] = None
+        self._fs_shortcut: Optional[QShortcut] = None
+        self._main_layout: Optional[QVBoxLayout] = None
         self._build_ui()
         self._update_marks_label()
+        # 在视频 widget 上装事件过滤器，用于全屏时双击退出
+        self.video.installEventFilter(self)
 
     def _build_ui(self):
         v = QVBoxLayout(self)
@@ -53,6 +61,8 @@ class SourcePlayerPane(QWidget):
         self.video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.video.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
         v.addWidget(self.video, 1)
+        # 保留主布局引用，全屏退出时把 video 放回原位置（index 0）
+        self._main_layout = v
         # 播放控制
         ctrl = QHBoxLayout()
         self.btn_play = QPushButton("▶")
@@ -166,6 +176,18 @@ class SourcePlayerPane(QWidget):
         if hasattr(self, "_placeholder") and self._placeholder.isVisible():
             self._placeholder.resize(self.video.size())
 
+    def eventFilter(self, obj, event):
+        """拦截：全屏窗口的关闭事件 + 视频 widget 的双击事件（用于退出全屏）。"""
+        if obj is self._fs_window and event.type() == QEvent.Close:
+            # 窗口正在关闭（点标题栏 × 或系统级退出全屏）→ 同步清理内部状态
+            self._exit_fullscreen()
+            return False  # 让关闭事件正常传播
+        if obj is self.video and event.type() == QEvent.MouseButtonDblClick:
+            if self._fs_window is not None:
+                self._exit_fullscreen()
+                return True
+        return super().eventFilter(obj, event)
+
     # ---- 公共 API ----
 
     def load_video(self, path: str):
@@ -212,14 +234,73 @@ class SourcePlayerPane(QWidget):
             self.player.play()
 
     def _toggle_fullscreen(self):
-        """切到全屏（信号让 MainWindow 把 dock 全屏化）。"""
-        # 按钮文字随状态切换；MainWindow 处理完会调 set_fullscreen_state 回来
-        current_is_full = self.btn_fullscreen.text() == "⛶"
-        self.fullscreenToggled.emit(not current_is_full)
+        """切到全屏：内部用独立 QMainWindow 装 QVideoWidget。
+        不再走 dock.showFullScreen()（浮窗态 QDockWidget 在 macOS 上不可靠）。"""
+        if self._fs_window is None:
+            self._enter_fullscreen()
+        else:
+            self._exit_fullscreen()
+
+    def _enter_fullscreen(self):
+        """新建顶层 QMainWindow，把 QVideoWidget 搬进去并 showFullScreen。"""
+        if self._fs_window is not None or not self._current_path:
+            return
+        if not Path(self._current_path).exists():
+            self.lbl_status.setText(f"文件不存在，无法全屏: {self._current_path}")
+            return
+        # 新建顶层全屏窗口
+        self._fs_window = QMainWindow()
+        self._fs_window.setWindowTitle(f"全屏预览 - {Path(self._current_path).name}")
+        self._fs_window.setStyleSheet("QMainWindow { background-color: #000; }")
+        # 把 video 从原父（SourcePlayerPane）脱离
+        if self.video.parentWidget() is not None:
+            self.video.setParent(None)
+        # 放到全屏窗口
+        self._fs_window.setCentralWidget(self.video)
+        # 让 video 真正填满黑底（无控制条时上下不会留白条）
+        self.video.setMinimumSize(0, 0)
+        # Esc 退出全屏
+        self._fs_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self._fs_window)
+        self._fs_shortcut.setContext(Qt.ApplicationShortcut)
+        self._fs_shortcut.activated.connect(self._exit_fullscreen)
+        # 拦截窗口关闭事件（用户点标题栏关闭按钮也能正确退出）
+        self._fs_window.installEventFilter(self)
+        # 显示全屏
+        self._fs_window.showFullScreen()
+        # 重新设置 video output（reparent 后确保播放器连上新窗口）
+        self.player.setVideoOutput(self.video)
+        # 按钮文字切换为"退出全屏"图标
+        self.btn_fullscreen.setText("⤢")
+        self.fullscreenToggled.emit(True)
+
+    def _exit_fullscreen(self):
+        """退出全屏：把 QVideoWidget 搬回 SourcePlayerPane 的主布局。"""
+        if self._fs_window is None:
+            return
+        # 从全屏窗口取出 video（takeCentralWidget 会自动 setParent(None)）
+        self._fs_window.takeCentralWidget()
+        # 放回主布局（原来在 index 0，stretch=1）
+        if self._main_layout is not None:
+            self._main_layout.insertWidget(0, self.video, 1)
+        self.video.setMinimumHeight(180)
+        # 清理全屏窗口
+        self._fs_window.removeEventFilter(self)
+        if self._fs_shortcut is not None:
+            self._fs_shortcut.deleteLater()
+            self._fs_shortcut = None
+        self._fs_window.close()
+        self._fs_window.deleteLater()
+        self._fs_window = None
+        # 重新连回原父（虽然 widget 自己的 surface 会跟随 parent window，
+        # 但显式再 setVideoOutput 一次最稳）
+        self.player.setVideoOutput(self.video)
+        # 按钮文字切回"进入全屏"
+        self.btn_fullscreen.setText("⛶")
+        self.fullscreenToggled.emit(False)
 
     def set_fullscreen_state(self, is_full: bool):
-        """MainWindow 切完全屏后回调更新按钮文字。"""
-        # 进入全屏 → "⤢"（退出全屏的图标）；普通 → "⛶"（进入全屏）
+        """保留旧 API 以兼容 MainWindow 调用（现在全屏状态由本类内部管理）。"""
+        # 防御性更新按钮文字（正常情况下 _enter/_exit 内部已设置）
         self.btn_fullscreen.setText("⤢" if is_full else "⛶")
 
     def _on_slider_moved(self, pos_ms: int):
