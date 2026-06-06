@@ -45,11 +45,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      # ---- 装 uv（自带 Python 3.12，替代 setup-python@v5 + cache:'pip'） ----
+      # 用 uv 就不要 setup-python 那个 cache:'pip'，否则会因为没 pip 缓存目录标红假错
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
         with:
-          python-version: '3.12'
-          cache: 'pip'
+          version: "latest"
+          python-version: "3.12"
 
       # ---- 装 ffmpeg（每个 OS 各自的包管理器） ----
       - name: Install ffmpeg (macOS)
@@ -65,17 +67,18 @@ jobs:
         run: choco install ffmpeg -y
         shell: powershell
 
-      # ---- 装 uv + 同步依赖 ----
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
-        with:
-            version: "latest"
-
+      # ---- 同步依赖（uv 已在前面装好 + 顺带装了 Python 3.12） ----
       - name: Sync deps (含 PyInstaller)
+        # 关键：覆盖 pyproject.toml 里的 Tsinghua 镜像 → 走官方 PyPI。
+        # Tsinghua 对 Windows wheel（PyInstaller 等）经常 403 限流；CI 在国外
+        # 走官方 PyPI 既快又全。本机开发依然用 Tsinghua（pyproject.toml 不变）。
+        env:
+          UV_INDEX_URL: https://pypi.org/simple
         run: uv sync --group dev
 
       # ---- 跑 PyInstaller ----
-      - name: Build with PyInstaller
+      - name: Build with PyInstaller (macOS / Linux)
+        if: runner.os != 'Windows'
         run: .venv/bin/pyinstaller video-combine.spec --noconfirm --clean
         shell: bash
 
