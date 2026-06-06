@@ -77,15 +77,20 @@ jobs:
         run: uv sync --group dev
 
       # ---- 跑 PyInstaller ----
+      # 用 `python -m PyInstaller` 而不是直接调 pyinstaller 二进制，跨平台都稳：
+      #   - Windows runner 默认 shell 是 Git Bash，`\Scripts\pyinstaller.exe` 里
+      #     反斜杠会被当转义符 → "command not found"
+      #   - python -m 永远能找到 PyInstaller（pip 装到 .venv/Scripts/ 的 entry point
+      #     名是 pyinstaller.exe / pyinstaller 都有可能；用 -m 一致）
       - name: Build with PyInstaller (macOS / Linux)
         if: runner.os != 'Windows'
-        run: .venv/bin/pyinstaller video-combine.spec --noconfirm --clean
+        run: .venv/bin/python -m PyInstaller video-combine.spec --noconfirm --clean
         shell: bash
 
-      # Windows runner 的 PyInstaller 在 .venv/Scripts 下
       - name: Build with PyInstaller (Windows)
         if: runner.os == 'Windows'
-        run: .venv\Scripts\pyinstaller.exe video-combine.spec --noconfirm --clean
+        # Git Bash 下用正斜杠避免反斜杠转义
+        run: .venv/Scripts/python.exe -m PyInstaller video-combine.spec --noconfirm --clean
         shell: bash
 
       # ---- 验证产物存在 ----
