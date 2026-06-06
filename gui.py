@@ -694,6 +694,11 @@ class MainWindow(QMainWindow):
         self.source_player.fullscreenToggled.connect(self._on_source_player_fullscreen)
         # 源视频播放器 → 视频比例变化（让 dock 按比例 resize）
         self.source_player.videoAspectChanged.connect(self._on_source_player_aspect_changed)
+        # 源视频播放器 → 浮层态下"上一个/下一个"
+        self.source_player.prevSourceRequested.connect(lambda: self._navigate_source(-1))
+        self.source_player.nextSourceRequested.connect(lambda: self._navigate_source(+1))
+        # 源视频播放器 → 浮层关闭（防止内部状态不一致，单纯兜底）
+        self.source_player.floatingClosed.connect(lambda: self._log("源预览已放回主界面"))
 
         # === 时间轴信号 ===
         self.timeline.clipReordered.connect(self._on_clip_reordered)
@@ -1056,6 +1061,44 @@ class MainWindow(QMainWindow):
         保留此回调用于将来扩展（比如想按比例调左栏宽度）。"""
         # no-op：源播放器已嵌入左栏，宽高由 splitter 拖动控制
         return
+
+    def _navigate_source(self, direction: int):
+        """源预览浮层态"上一个/下一个" → 在源表中选另一行。
+
+        direction: -1 = 上一个（行号减 1，wrap 到末尾）；+1 = 下一个（行号加 1，wrap 到开头）。
+        只在可见行（未过滤掉）之间跳转；找不到则给出状态提示。
+        """
+        n = self.src_table.rowCount()
+        if n <= 0:
+            return
+        cur = self.src_table.currentRow()
+        if cur < 0:
+            cur = 0
+        # 收集所有可见行
+        visible_rows = [r for r in range(n) if not self.src_table.isRowHidden(r)]
+        if not visible_rows:
+            return
+        # 在可见行中找当前 row 的索引
+        try:
+            i = visible_rows.index(cur)
+        except ValueError:
+            # 当前选中的行被过滤掉了：定位到第一个可见行
+            new_row = visible_rows[0]
+            self.src_table.setCurrentCell(new_row, 0)
+            self._log(f"切换到 {Path(self.src_table.item(new_row, 0).data(Qt.UserRole)).name}")
+            return
+        new_i = (i + direction) % len(visible_rows)
+        if new_i == i:
+            # 已经是首/尾，循环回自身 —— 显式提示一下
+            return
+        new_row = visible_rows[new_i]
+        self.src_table.setCurrentCell(new_row, 0)
+        # setCurrentCell 会触发 itemSelectionChanged → _on_source_selection_changed → load_video
+        path_item = self.src_table.item(new_row, 0)
+        if path_item is not None:
+            path = path_item.data(Qt.UserRole)
+            if path:
+                self._log(f"切换源: {Path(path).name}")
 
     # ---------- 时间轴操作 ----------
 
